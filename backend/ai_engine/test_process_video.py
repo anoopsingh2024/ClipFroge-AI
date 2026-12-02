@@ -1,4 +1,6 @@
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 import process_video
@@ -68,6 +70,50 @@ class FastVisualProcessingTests(unittest.TestCase):
         self.assertEqual(process_video.audio_level(0.2, "Voice volume"), 0.2)
         with self.assertRaises(ValueError):
             process_video.audio_level(1.1, "Voice volume")
+
+    def test_headline_uses_transcribed_content_when_available(self):
+        headline, source = process_video.create_viral_headline(
+            [{"start": 10, "end": 18, "text": "The secret to building better habits is starting small."}],
+            {"start": 0, "end": 30},
+            [],
+        )
+
+        self.assertEqual(headline, "The secret to building better habits is starting small")
+        self.assertEqual(source, "transcript")
+
+    def test_headline_fallback_uses_existing_clip_analysis(self):
+        headline, source = process_video.create_viral_headline(
+            [],
+            {"start": 0, "end": 30},
+            [{"time": 1, "visualMotion": 0.8, "audioEnergy": 0.2}],
+        )
+
+        self.assertEqual(headline, "The Action Starts Right Here")
+        self.assertEqual(source, "visual-motion")
+
+    def test_headline_and_subscribe_are_added_to_existing_black_band(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ass_path = Path(directory) / "headline.ass"
+            process_video.create_ass_captions(
+                [], 0, 30, ass_path, 720, 1280,
+                "The Action Starts Right Here", 400,
+            )
+            text = ass_path.read_text(encoding="utf-8-sig")
+
+        self.assertIn("ViralHeadline", text)
+        self.assertIn("The Action Starts Right\\NHere", text)
+        self.assertIn("SUBSCRIBE", text)
+
+    def test_headline_is_not_drawn_over_video_when_black_band_is_too_small(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ass_path = Path(directory) / "headline.ass"
+            process_video.create_ass_captions(
+                [], 0, 30, ass_path, 720, 1280,
+                "The Action Starts Right Here", 100,
+            )
+            text = ass_path.read_text(encoding="utf-8-sig")
+
+        self.assertNotIn("Dialogue: 1,", text)
 
 
 if __name__ == "__main__":

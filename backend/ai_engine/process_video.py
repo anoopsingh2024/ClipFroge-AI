@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import wave
@@ -497,11 +498,15 @@ def escape_ass(value):
 
 
 def create_ass_captions(
-    transcript, clip_start, clip_end, ass_path, width=720, height=1280
+    transcript, clip_start, clip_end, ass_path, width=720, height=1280,
+    headline=None, headline_band_height=0
 ):
     font_size = max(24, round(47 * height / 1280))
     margin = max(24, round(43 * width / 720))
     vertical_margin = max(70, round(220 * height / 1280))
+    headline_scale = min(width / 720, height / 1280)
+    headline_font_size = max(28, round(48 * headline_scale))
+    subscribe_font_size = max(22, round(30 * headline_scale))
     header = r"""[Script Info]
 Title: ClipForge AI Captions
 ScriptType: v4.00+
@@ -512,6 +517,8 @@ PlayResY: {height}
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,Arial,{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,{margin},{margin},{vertical_margin},1
+Style: ViralHeadline,Arial,{headline_font_size},&H00FFFFFF,&H00FFFFFF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,3,2,8,{margin},{margin},0,1
+Style: Subscribe,Arial,{subscribe_font_size},&H00D2A6FF,&H00D2A6FF,&H00101010,&H80000000,-1,0,0,0,100,100,1,0,1,2,2,8,{margin},{margin},0,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """.format(
@@ -520,9 +527,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         font_size=font_size,
         margin=margin,
         vertical_margin=vertical_margin,
+        headline_font_size=headline_font_size,
+        subscribe_font_size=subscribe_font_size,
     )
     lines = [header]
     count = 0
+    headline_lines = wrap_headline(headline, width, headline_font_size) if headline else []
+    if headline_lines:
+        headline_height = len(headline_lines) * headline_font_size * 1.25
+        subscribe_gap = max(14, round(20 * height / 1280))
+        group_height = headline_height + subscribe_gap + subscribe_font_size * 1.3
+        if group_height <= headline_band_height:
+            headline_y = max(12, round((headline_band_height - group_height) / 2))
+            subscribe_y = round(headline_y + headline_height + subscribe_gap)
+            lines.append(
+                f"Dialogue: 1,{ass_time(0)},{ass_time(clip_end - clip_start)},"
+                f"ViralHeadline,,0,0,0,,"
+                f"{{\\an8\\pos({width // 2},{headline_y})}}"
+                + r"\N".join(escape_ass(line) for line in headline_lines)
+            )
+            lines.append(
+                f"Dialogue: 1,{ass_time(0)},{ass_time(clip_end - clip_start)},"
+                f"Subscribe,,0,0,0,,"
+                f"{{\\an8\\pos({width // 2},{subscribe_y})}}SUBSCRIBE"
+            )
     for segment in transcript:
         words = [w for w in segment.get("words", []) if w["end"] > clip_start and w["start"] < clip_end]
         for offset in range(0, len(words), 4):
@@ -542,6 +570,62 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             count += 1
     ass_path.write_text("\n".join(lines), encoding="utf-8-sig")
     return count
+
+
+def wrap_headline(headline, width, font_size):
+    max_characters = max(16, int(width / (font_size * 0.55)))
+    lines = []
+    current = ""
+    for word in headline.split():
+        candidate = f"{current} {word}".strip()
+        if current and len(candidate) > max_characters:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    if len(lines) > 2:
+        lines = lines[:2]
+        lines[-1] = lines[-1].rstrip(".,!?;:-") + "..."
+    return lines
+
+
+def create_viral_headline(transcript, clip, timeline):
+    source_text = " ".join(
+        segment.get("text", "").strip()
+        for segment in transcript
+        if segment["end"] > clip["start"] and segment["start"] < clip["end"]
+    )
+    sentences = [
+        sentence.strip(" \t\r\n.,!?;:-")
+        for sentence in re.split(r"(?<=[.!?])\s+", source_text)
+        if sentence.strip()
+    ]
+    if sentences:
+        sentence = max(
+            sentences,
+            key=lambda item: (
+                any(cue in item.lower() for cue in INTEREST_WORDS),
+                min(len(item.split()), 12),
+            ),
+        )
+        words = sentence.split()[:10]
+        headline = " ".join(words).strip(" \t\r\n.,!?;:-")
+        if len(headline) > 88:
+            headline = headline[:88].rsplit(" ", 1)[0].rstrip(".,!?;:-")
+        return headline, "transcript"
+
+    rows = [row for row in timeline if clip["start"] <= row["time"] < clip["end"]]
+    motion = sum(row.get("visualMotion", 0.0) for row in rows) / max(1, len(rows))
+    speech = sum(row.get("audioEnergy", 0.0) for row in rows) / max(1, len(rows))
+    if motion >= 0.55:
+        return "The Action Starts Right Here", "visual-motion"
+    if speech >= 0.6:
+        return "Listen to What Happens Next", "audio-energy"
+    if rows and motion < 0.2 and speech < 0.2:
+        return "A Quiet Moment Worth Staying For", "calm-scene"
+    return "Watch This Moment Unfold", "highlight-context"
 
 
 def escape_filter_path(file_path):
@@ -837,8 +921,18 @@ def render_clip(
         profile, clip["interestScore"], mood, editing_style
     )
     music_path, music_info = choose_requested_music_track(music_track, mood)
+    headline, headline_source = create_viral_headline(transcript, clip, timeline)
+    source_width = max(1, int(profile.get("width", width)))
+    source_height = max(1, int(profile.get("height", height)))
+    fit_scale = min(width / source_width, height / source_height)
+    fitted_height = source_height * fit_scale
+    safe_top_band = max(0, round(
+        (height - fitted_height) / 2 - fitted_height * 0.045 / 2
+    ))
+    has_headline_overlay = bool(headline and safe_top_band >= 180)
     caption_count = create_ass_captions(
-        transcript, clip["start"], clip["end"], ass_path, width, height
+        transcript, clip["start"], clip["end"], ass_path, width, height,
+        headline, safe_top_band
     )
     duration = float(clip["duration"])
     zoom = zoom_expression(mood, effects, duration)
@@ -853,7 +947,7 @@ def render_clip(
         f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps=24[vbase]"
     )
     filters = []
-    if caption_count:
+    if caption_count or has_headline_overlay:
         filters.append(f"ass=filename='{escape_filter_path(ass_path)}'")
     filters.append("format=yuv420p")
     video_chain += ";[vbase]" + ",".join(filters) + "[vout]"
@@ -918,6 +1012,8 @@ def render_clip(
         "duration": clip["duration"], "start": clip["start"], "end": clip["end"],
         "interestScore": clip["interestScore"], "features": clip.get("features", {}),
         "mood": mood, "music": music_info, "captionCount": caption_count,
+        "headline": headline if safe_top_band >= 180 else None,
+        "headlineSource": headline_source if safe_top_band >= 180 else None,
         "autoEdited": True,
         "framing": f"{output_format}-black-background-with-fitted-video",
         "filter": filter_name,
