@@ -13,7 +13,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from faster_whisper import WhisperModel
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 MUSIC_DIR = BASE_DIR / "music"
@@ -235,6 +234,16 @@ def normalize(values):
 
 
 def transcribe(path, model_name):
+    try:
+        from faster_whisper import WhisperModel
+    except (ImportError, OSError) as error:
+        warning = (
+            "Speech transcription is unavailable; continuing with visual and audio "
+            f"analysis only. {error}"
+        )
+        print(warning, file=sys.stderr, flush=True)
+        return [], "unavailable", warning
+
     device = "cpu"
     compute_type = "int8"
     try:
@@ -274,7 +283,7 @@ def transcribe(path, model_name):
                 "text": text,
                 "words": text.split(),
             })
-    return transcript, getattr(info, "language", None) or "unknown"
+    return transcript, getattr(info, "language", None) or "unknown", None
 
 
 def frame_value(values, second):
@@ -442,13 +451,22 @@ def choose_music_track():
 
 
 def make_filter_graph(
-    count, segment_duration, transition, width, height, has_audio, audio_mode, music_index, target
+    count, segment_duration, transition, width, height, has_audio, audio_mode, music_index,
+    target, editing_style="clean",
 ):
+    style_filter = {
+        "clean": "eq=contrast=1.03:saturation=1.04:brightness=0.003",
+        "cinematic": (
+            "eq=contrast=1.08:saturation=1.05:gamma=0.99,"
+            "colorbalance=rs=0.025:bs=-0.018"
+        ),
+        "social": "eq=contrast=1.08:saturation=1.16:gamma=1.01",
+    }[editing_style]
     graph = []
     for index in range(count):
         graph.append(
             f"[{index}:v:0]fps=30,scale={width}:{height},setsar=1,"
-            f"format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{index}]"
+            f"{style_filter},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{index}]"
         )
         if audio_mode != "licensed-music":
             if audio_mode == "original" and has_audio:
@@ -501,7 +519,7 @@ def make_filter_graph(
 
 def render(
     source, output, clips, segment_duration, transition, width, height, has_audio,
-    audio_mode, quality, ffmpeg, target,
+    audio_mode, quality, ffmpeg, target, editing_style,
 ):
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
     for clip in clips:
@@ -520,7 +538,7 @@ def render(
 
     graph = make_filter_graph(
         len(clips), segment_duration, transition, width, height, has_audio,
-        audio_mode, music_index, target
+        audio_mode, music_index, target, editing_style
     )
     command.extend([
         "-filter_complex", graph, "-map", "[vout]", "-map", "[aout]",
@@ -610,6 +628,9 @@ def make_movie(args):
     proxy = work_dir / "analysis-proxy.mp4"
     fingerprint = source_fingerprint(source)
     cached = load_analysis_cache(source, fingerprint)
+    transcript_warning = None
+    analysis_mode = getattr(args, "analysis_mode", "fast_visual")
+    editing_style = getattr(args, "editing_style", "clean")
     if cached:
         progress("Reusing cached full-video analysis", 72)
         energy = cached["energy"]
@@ -619,6 +640,23 @@ def make_movie(args):
         faces = cached["faces"]
         transcript = cached["transcript"]
         language = cached["language"]
+        if language == "unavailable":
+            transcript_warning = (
+                "Speech transcription is unavailable; using visual and audio analysis only."
+            )
+        elif language == "skipped_fast_visual":
+            transcript_warning = "Fast visual mode skipped full speech transcription."
+        if (
+            has_audio and analysis_mode == "transcript_aware" and
+            language in {"unavailable", "skipped_fast_visual"}
+        ):
+            model_name = os.environ.get("CLIPFORGE_WHISPER_MODEL", "small").strip() or "small"
+            transcript, language, transcript_warning = transcribe(source, model_name)
+            if language not in {"unavailable", "skipped_fast_visual"}:
+                save_analysis_cache(
+                    source, fingerprint, energy, histograms, motions, scenes, faces,
+                    transcript, language
+                )
     else:
         progress("Creating low-resolution scene-analysis proxy", 5)
         build_proxy(source, proxy, args.ffmpeg)
@@ -628,18 +666,41 @@ def make_movie(args):
         progress("Analyzing full-length audio intensity", 26)
         energy = extract_audio_levels(source, args.ffmpeg, duration) if has_audio else [0.0] * int(math.ceil(duration))
 
-        progress("Transcribing dialogue across the complete source", 32)
+        progress(
+            "Transcribing dialogue across the complete source"
+            if analysis_mode == "transcript_aware"
+            else "Fast mode: skipping speech transcription",
+            32
+        )
         model_name = os.environ.get("CLIPFORGE_WHISPER_MODEL", "small").strip() or "small"
-        transcript, language = transcribe(source, model_name) if has_audio else ([], "none")
+        if has_audio and analysis_mode == "transcript_aware":
+            transcript, language, transcript_warning = transcribe(source, model_name)
+        elif has_audio:
+            transcript, language = [], "skipped_fast_visual"
+            transcript_warning = "Fast visual mode skipped full speech transcription."
+        else:
+            transcript, language = [], "none"
         save_analysis_cache(
             source, fingerprint, energy, histograms, motions, scenes, faces, transcript, language
         )
-    progress("Ranking context, dialogue, scenes, and repetition", 72)
+    progress(
+        "Ranking context, dialogue, scenes, and repetition"
+        if language not in {"unavailable", "skipped_fast_visual", "none"}
+        else "Ranking visual and audio highlights",
+        72
+    )
     clips, segment_duration, transition = rank_candidates(
         duration, target, transcript, energy, motions, scenes, faces, histograms
     )
     if not clips:
         raise RuntimeError("No usable scenes were found in the uploaded video.")
+
+    signals = [
+        "sceneChanges", "visualMotion", "facePresence",
+        "audioIntensity", "duplicateSceneSimilarity",
+    ]
+    if language not in {"unavailable", "skipped_fast_visual", "none"}:
+        signals[:0] = ["fullLengthTranscript", "dialogueDensity", "contextKeywords"]
 
     width, height = source_width, source_height
     scale = min(1.0, 1920 / max(width, height))
@@ -649,7 +710,7 @@ def make_movie(args):
     progress("Editing selected original-quality scenes", 78)
     music_metadata, video_encoder = render(
         source, output, clips, segment_duration, transition, width, height,
-        has_audio, args.audio_mode, args.quality, args.ffmpeg, target
+        has_audio, args.audio_mode, args.quality, args.ffmpeg, target, editing_style
     )
     progress("Verifying final MP4 and audio/video duration", 96)
     (
@@ -678,14 +739,13 @@ def make_movie(args):
         "sceneChangesDetected": int(sum(scenes)),
         "selectedScenes": len(clips),
         "audioMode": args.audio_mode,
+        "analysisMode": analysis_mode,
+        "editingStyle": editing_style,
         "music": music_metadata,
         "analysis": {
-            "signals": [
-                "fullLengthTranscript", "dialogueDensity", "contextKeywords",
-                "sceneChanges", "visualMotion", "facePresence",
-                "audioIntensity", "duplicateSceneSimilarity",
-            ],
+            "signals": signals,
             "method": "heuristic transcript and visual ranking; review the summary before publishing",
+            "warnings": [transcript_warning] if transcript_warning else [],
         },
         "processingSeconds": round(time.monotonic() - started, 1),
     }
@@ -704,6 +764,14 @@ def main():
     parser.add_argument("--duration-minutes", required=True, type=int, choices=[10, 15])
     parser.add_argument("--quality", required=True, choices=["standard", "high"])
     parser.add_argument("--audio-mode", required=True, choices=["original", "muted", "licensed-music"])
+    parser.add_argument(
+        "--analysis-mode", choices=["fast_visual", "transcript_aware"],
+        default="fast_visual"
+    )
+    parser.add_argument(
+        "--editing-style", choices=["clean", "cinematic", "social"],
+        default="clean"
+    )
     parser.add_argument("--ffmpeg", required=True)
     parser.add_argument("--ffprobe", required=True)
     args = parser.parse_args()

@@ -45,9 +45,13 @@ const PYTHON_SCRIPT = path.join(
 const MAX_FILE_SIZE = 1024 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 20 * 60 * 1000;
 const PROCESS_TIMEOUT_MS = 60 * 60 * 1000;
-const JOB_EXPIRY_MS = 30 * 60 * 1000;
+const JOB_EXPIRY_MS = 20 * 60 * 1000;
+const OUTPUT_JOB_DIRECTORY = path.join(outputDirectory, '.clipforge-jobs');
+type AnalysisMode = 'fast_visual' | 'transcript_aware';
+type EditingStyle = 'clean' | 'cinematic' | 'social';
 fs.mkdirSync(uploadDirectory, { recursive: true });
 fs.mkdirSync(outputDirectory, { recursive: true });
+fs.mkdirSync(OUTPUT_JOB_DIRECTORY, { recursive: true });
 const allowedMimeTypes = [
   'video/mp4',
   'video/webm',
@@ -81,11 +85,29 @@ const upload = multer({
 });
 interface DownloadJob {
   filenames: string[];
+  expiresAt: number;
   timer: NodeJS.Timeout;
 }
 const downloadJobs = new Map<string, DownloadJob>();
+const activeProcessingPrefixes = new Set<string>();
 // Prevent duplicate URL submissions from starting parallel downloads/AI jobs.
 const activeUrlJobs = new Set<string>();
+
+function getEditingOptions(body: unknown): {
+  analysisMode: AnalysisMode;
+  editingStyle: EditingStyle;
+} | null {
+  const options = typeof body === 'object' && body !== null
+    ? body as Record<string, unknown>
+    : {};
+  const analysisMode = options.analysisMode ?? 'fast_visual';
+  const editingStyle = options.editingStyle ?? 'clean';
+  if (
+    (analysisMode !== 'fast_visual' && analysisMode !== 'transcript_aware') ||
+    (editingStyle !== 'clean' && editingStyle !== 'cinematic' && editingStyle !== 'social')
+  ) return null;
+  return { analysisMode, editingStyle };
+}
 function isSafeLocalFilename(filename: string): boolean {
   return (
     typeof filename === 'string' &&
@@ -285,25 +307,99 @@ async function removeGeneratedFiles(
       )
   );
 }
-async function cleanupJob(jobId: string): Promise<void> {
-  const job = downloadJobs.get(jobId);
-  if (!job) return;
-  clearTimeout(job.timer);
-  downloadJobs.delete(jobId);
-  await removeGeneratedFiles(job.filenames);
-  console.log(`[CLEANUP] Temporary clips deleted: ${jobId}`);
+
+function isGeneratedClip(filename: string): boolean {
+  return isSafeLocalFilename(filename) &&
+    /^[a-z0-9._-]+-highlight-\d{2}\.mp4$/i.test(filename);
 }
-function createDownloadJob(filenames: string[]): string {
-  const jobId = randomUUID();
+
+function outputJobPath(jobId: string): string {
+  return path.join(OUTPUT_JOB_DIRECTORY, `${jobId}.json`);
+}
+
+function scheduleJobCleanup(jobId: string, job: Omit<DownloadJob, 'timer'>): DownloadJob {
   const timer = setTimeout(() => {
     void cleanupJob(jobId);
-  }, JOB_EXPIRY_MS);
-  downloadJobs.set(jobId, {
-    filenames,
-    timer
-  });
+  }, Math.max(0, job.expiresAt - Date.now()));
+  timer.unref();
+  return { ...job, timer };
+}
+
+async function cleanupJob(jobId: string): Promise<void> {
+  const job = downloadJobs.get(jobId);
+  if (job) {
+    clearTimeout(job.timer);
+    downloadJobs.delete(jobId);
+    await removeGeneratedFiles(job.filenames);
+  }
+  await removeFile(outputJobPath(jobId));
+  console.log(`[CLEANUP] Temporary clips deleted: ${jobId}`);
+}
+async function createDownloadJob(filenames: string[]): Promise<string> {
+  const jobId = randomUUID();
+  const job = { filenames, expiresAt: Date.now() + JOB_EXPIRY_MS };
+  await fs.promises.writeFile(outputJobPath(jobId), JSON.stringify(job), { mode: 0o600 });
+  downloadJobs.set(jobId, scheduleJobCleanup(jobId, job));
   return jobId;
 }
+
+async function restoreDownloadJobs(): Promise<void> {
+  const now = Date.now();
+  const referencedFiles = new Set<string>();
+  for (const name of await fs.promises.readdir(OUTPUT_JOB_DIRECTORY).catch(() => [])) {
+    if (!name.endsWith('.json')) continue;
+    const jobId = name.slice(0, -5);
+    try {
+      const saved = JSON.parse(
+        await fs.promises.readFile(path.join(OUTPUT_JOB_DIRECTORY, name), 'utf8')
+      ) as { filenames?: unknown; expiresAt?: unknown };
+      if (
+        !/^[0-9a-f-]{36}$/i.test(jobId) ||
+        !Array.isArray(saved.filenames) ||
+        !saved.filenames.every(filename => typeof filename === 'string' && isGeneratedClip(filename)) ||
+        typeof saved.expiresAt !== 'number' ||
+        !Number.isFinite(saved.expiresAt)
+      ) {
+        await removeFile(path.join(OUTPUT_JOB_DIRECTORY, name));
+        continue;
+      }
+      const filenames = saved.filenames as string[];
+      if (saved.expiresAt <= now) {
+        await removeGeneratedFiles(filenames);
+        await cleanupJob(jobId);
+        continue;
+      }
+      for (const filename of filenames) referencedFiles.add(filename);
+      if (!downloadJobs.has(jobId)) {
+        downloadJobs.set(
+          jobId,
+          scheduleJobCleanup(jobId, { filenames, expiresAt: saved.expiresAt })
+        );
+      }
+    } catch (error) {
+      console.warn('[CLEANUP] Unable to restore temporary clip job:', String(error));
+    }
+  }
+
+  for (const name of await fs.promises.readdir(outputDirectory).catch(() => [])) {
+    if (!isGeneratedClip(name) || referencedFiles.has(name)) continue;
+    const prefix = name.replace(/-highlight-\d{2}\.mp4$/i, '');
+    if (activeProcessingPrefixes.has(prefix)) continue;
+    const filePath = path.join(outputDirectory, name);
+    const stats = await fs.promises.stat(filePath).catch(() => null);
+    if (stats && now - stats.mtimeMs >= JOB_EXPIRY_MS) await removeFile(filePath);
+  }
+}
+
+void restoreDownloadJobs().catch(error =>
+  console.error('[CLEANUP] Temporary clip recovery failed:', error)
+);
+const outputCleanupTimer = setInterval(() => {
+  void restoreDownloadJobs().catch(error =>
+    console.error('[CLEANUP] Temporary clip cleanup failed:', error)
+  );
+}, 60_000);
+outputCleanupTimer.unref();
 function checkProcessingDependencies(): string | null {
   if (!fs.existsSync(PYTHON_SCRIPT)) {
     return `AI processing script not found: ${PYTHON_SCRIPT}`;
@@ -557,17 +653,33 @@ async function downloadPublicVideo(
   throw new Error(`YouTube/Facebook download failed: ${message}`);
 }
 
-async function runPython(inputPath: string): Promise<any> {
-  const pythonPath = resolvedPythonPath || await resolvePythonWithYtDlp();
+async function runPython(
+  inputPath: string,
+  analysisMode: AnalysisMode,
+  editingStyle: EditingStyle
+): Promise<any> {
+  const defaultPythonPath = process.platform === 'win32'
+    ? localWindowsPythonPath
+    : localLinuxPythonPath;
+  const pythonPath = resolvedPythonPath ||
+    configuredPythonPath ||
+    (fs.existsSync(defaultPythonPath) ? defaultPythonPath : process.platform === 'win32' ? 'python' : 'python3');
   return new Promise((resolve, reject) => {
+    const ffmpegDirectory = path.dirname(path.resolve(FFMPEG_PATH));
     const child = spawn(
       pythonPath,
-      [PYTHON_SCRIPT, '--input', inputPath],
+      [
+        PYTHON_SCRIPT,
+        '--input', inputPath,
+        '--analysis-mode', analysisMode,
+        '--editing-style', editingStyle
+      ],
       {
         cwd: BASE_DIR,
         windowsHide: true,
         env: {
           ...process.env,
+          PATH: `${ffmpegDirectory}${path.delimiter}${process.env.PATH || ''}`,
           CLIPFORGE_FFMPEG: FFMPEG_PATH,
           CLIPFORGE_FFPROBE: FFPROBE_PATH
         }
@@ -607,12 +719,24 @@ async function runPython(inputPath: string): Promise<any> {
       settled = true;
       clearTimeout(timeout);
       let result: any;
-      try {
-        result = JSON.parse(stdout.trim());
-      } catch {
+      const output = stdout.trim();
+      if (!output) {
         reject(
           new Error(
-            `Invalid AI response. ${stderr.slice(-2500)} ${stdout.slice(-2500)}`
+            `AI engine exited with code ${code ?? 'unknown'} without JSON output. ` +
+            (stderr.trim().slice(-4000) || '')
+          )
+        );
+        return;
+      }
+      try {
+        result = JSON.parse(output);
+      } catch (error) {
+        const detail = stderr.trim().slice(-4000) ||
+          (error instanceof Error ? error.message : String(error));
+        reject(
+          new Error(
+            `AI engine returned invalid JSON: ${detail}`
           )
         );
         return;
@@ -635,7 +759,9 @@ async function processInputVideo(
   inputPath: string,
   res: Response,
   source: 'upload' | 'url',
-  platform?: string
+  platform: string | undefined,
+  analysisMode: AnalysisMode,
+  editingStyle: EditingStyle
 ): Promise<void> {
   const dependencyError = checkProcessingDependencies();
   if (dependencyError) {
@@ -648,12 +774,14 @@ async function processInputVideo(
   }
   let generatedFilenames: string[] = [];
   let processingSucceeded = false;
+  const processingPrefix = path.basename(inputPath, path.extname(inputPath));
+  activeProcessingPrefixes.add(processingPrefix);
   try {
     console.log(
       '[CLIPFORGE] Processing started:',
       path.basename(inputPath)
     );
-    const aiResult = await runPython(inputPath);
+    const aiResult = await runPython(inputPath, analysisMode, editingStyle);
     if (!Array.isArray(aiResult.clips) || !aiResult.clips.length) {
       throw new Error('AI did not generate any highlight clips.');
     }
@@ -668,7 +796,7 @@ async function processInputVideo(
       }
       return filename;
     });
-    const jobId = createDownloadJob(generatedFilenames);
+    const jobId = await createDownloadJob(generatedFilenames);
     const clips = aiResult.clips.map((clip: any) => {
       const filename = String(clip.filename);
       const clipPath =
@@ -702,6 +830,7 @@ async function processInputVideo(
         backgroundStyle: clip.backgroundStyle ?? null,
         backgroundColors: clip.backgroundColors ?? [],
         selectedEffects: clip.selectedEffects ?? [],
+        editingStyle: clip.editingStyle ?? aiResult.editingStyle ?? editingStyle,
         effects: clip.effects ?? clip.selectedEffects ?? [],
         backgroundBlur: clip.backgroundBlur ?? null,
         framing: clip.framing ?? null,
@@ -715,7 +844,7 @@ async function processInputVideo(
     );
     res.status(200).json({
       success: true,
-      message: 'Your clips are ready to preview and download.',
+      message: 'Your clips are ready to preview and download. They are kept temporarily and expire in 20 minutes.',
       source,
       platform: platform || null,
       duration: aiResult.duration,
@@ -731,7 +860,10 @@ async function processInputVideo(
       downloadUrlAbsolute: `${PUBLIC_BACKEND_URL}/api/videos/download/${jobId}`,
       highlightCount: aiResult.totalClips ?? clips.length,
       highlights: clips,
-      expiresInMinutes: 30,
+      expiresInMinutes: 20,
+      expiresAt: downloadJobs.get(jobId)?.expiresAt,
+      analysisMode: aiResult.analysisMode ?? analysisMode,
+      editingStyle: aiResult.editingStyle ?? editingStyle,
       timeline: aiResult.timeline || [],
       analysis: aiResult.analysis || {}
     });
@@ -755,6 +887,7 @@ async function processInputVideo(
       });
     }
   } finally {
+    activeProcessingPrefixes.delete(processingPrefix);
     if (processingSucceeded) {
       await removeFile(inputPath);
     } else {
@@ -789,6 +922,13 @@ router.post(
 router.post(
   '/process/:filename',
   async (req: Request, res: Response) => {
+    const options = getEditingOptions(req.body);
+    if (!options) {
+      return res.status(400).json({
+        success: false,
+        message: 'Choose a supported processing mode and editing style.'
+      });
+    }
     const filename = getRouteParam(req.params.filename);
     if (!isSafeLocalFilename(filename)) {
       return res.status(400).json({
@@ -803,13 +943,23 @@ router.post(
         message: 'Uploaded video not found.'
       });
     }
-    await processInputVideo(inputPath, res, 'upload');
+    await processInputVideo(
+      inputPath, res, 'upload', undefined,
+      options.analysisMode, options.editingStyle
+    );
   }
 );
 // Process public YouTube or Facebook URL.
 router.post(
   '/process-url',
   async (req: Request, res: Response) => {
+    const options = getEditingOptions(req.body);
+    if (!options) {
+      return res.status(400).json({
+        success: false,
+        message: 'Choose a supported processing mode and editing style.'
+      });
+    }
     const validation = validateVideoUrl(req.body?.url);
     if (
       !validation.valid ||
@@ -881,7 +1031,9 @@ router.post(
         downloadedInputPath,
         res,
         'url',
-        validation.platform
+        validation.platform,
+        options.analysisMode,
+        options.editingStyle
       );
     } catch (error) {
       await removeFile(downloadedInputPath);
@@ -910,7 +1062,8 @@ router.get(
     const jobId = getRouteParam(req.params.jobId);
     const filename = getRouteParam(req.params.filename);
     const job = downloadJobs.get(jobId);
-    if (!job || !isSafeLocalFilename(filename)) {
+    if (!job || job.expiresAt <= Date.now() || !isSafeLocalFilename(filename)) {
+      if (job?.expiresAt !== undefined && job.expiresAt <= Date.now()) void cleanupJob(jobId);
       return res.status(404).json({
         success: false,
         message: 'Clip not found or expired.'
@@ -942,7 +1095,8 @@ router.get(
     const jobId = getRouteParam(req.params.jobId);
     const filename = getRouteParam(req.params.filename);
     const job = downloadJobs.get(jobId);
-    if (!job || !isSafeLocalFilename(filename)) {
+    if (!job || job.expiresAt <= Date.now() || !isSafeLocalFilename(filename)) {
+      if (job?.expiresAt !== undefined && job.expiresAt <= Date.now()) void cleanupJob(jobId);
       return res.status(404).json({
         success: false,
         message: 'Clip not found or expired.'
@@ -971,7 +1125,8 @@ router.get(
   async (req: Request, res: Response) => {
     const jobId = getRouteParam(req.params.jobId);
     const job = downloadJobs.get(jobId);
-    if (!job) {
+    if (!job || job.expiresAt <= Date.now()) {
+      if (job?.expiresAt !== undefined && job.expiresAt <= Date.now()) await cleanupJob(jobId);
       return res.status(404).json({
         success: false,
         message: 'Download expired. Please process your video again.'

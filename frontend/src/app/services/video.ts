@@ -1,6 +1,7 @@
 
 import { Injectable } from '@angular/core';
 import {
+  HttpErrorResponse,
   HttpClient,
   HttpEvent,
   HttpHeaders,
@@ -9,6 +10,38 @@ import {
 
 import { Observable } from 'rxjs';
 import { environment } from '../../environments/environment';
+
+export function movieMakerErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof HttpErrorResponse) {
+    const body: unknown = error.error;
+    if (
+      typeof body === 'object' &&
+      body !== null &&
+      !(body instanceof SyntaxError) &&
+      'message' in body &&
+      typeof body.message === 'string'
+    ) {
+      return body.message;
+    }
+    if (typeof body === 'string' && body.trim()) {
+      try {
+        const parsed: unknown = JSON.parse(body);
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          'message' in parsed &&
+          typeof parsed.message === 'string'
+        ) {
+          return parsed.message;
+        }
+      } catch {
+        return body;
+      }
+    }
+    return fallback;
+  }
+  return error instanceof Error ? error.message : fallback;
+}
 
 @Injectable({
   providedIn: 'root'
@@ -37,17 +70,30 @@ export class VideoService {
     return this.http.request(request);
   }
 
-  processVideo(filename: string): Observable<any> {
+  processVideo(
+    filename: string,
+    options: { analysisMode?: 'fast_visual' | 'transcript_aware'; editingStyle?: 'clean' | 'cinematic' | 'social' } = {}
+  ): Observable<any> {
     return this.http.post(
       `${this.API_URL}/process/${encodeURIComponent(filename)}`,
-      {}
+      {
+        analysisMode: options.analysisMode || 'fast_visual',
+        editingStyle: options.editingStyle || 'clean'
+      }
     );
   }
 
-  processVideoUrl(url: string): Observable<any> {
+  processVideoUrl(
+    url: string,
+    options: { analysisMode?: 'fast_visual' | 'transcript_aware'; editingStyle?: 'clean' | 'cinematic' | 'social' } = {}
+  ): Observable<any> {
     return this.http.post(
       `${this.API_URL}/process-url`,
-      { url }
+      {
+        url,
+        analysisMode: options.analysisMode || 'fast_visual',
+        editingStyle: options.editingStyle || 'clean'
+      }
     );
   }
 
@@ -127,6 +173,8 @@ export class VideoService {
     quality: 'standard' | 'high';
     audioMode: 'original' | 'muted' | 'licensed-music';
     copyrightSafe: boolean;
+    analysisMode: 'fast_visual' | 'transcript_aware';
+    editingStyle: 'clean' | 'cinematic' | 'social';
   }): Observable<any> {
     return this.http.post(`${this.MOVIE_MAKER_URL}/process`, options);
   }

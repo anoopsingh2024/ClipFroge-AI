@@ -149,9 +149,16 @@
 
 .settings-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
   gap: 13px;
   margin-top: 21px;
+}
+
+.fast-mode-note {
+  margin: 12px 0 0;
+  color: #96919f;
+  font-size: 11px;
+  line-height: 1.6;
 }
 
 .setting {

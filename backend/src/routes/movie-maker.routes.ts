@@ -24,6 +24,7 @@ const MAX_ACTIVE_JOBS = Math.max(
 );
 const UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
 const JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const OUTPUT_TTL_MS = 20 * 60 * 1000;
 const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi']);
 const PYTHON = process.env.CLIPFORGE_PYTHON ||
   (process.platform === 'win32'
@@ -36,6 +37,8 @@ const FFPROBE = process.env.CLIPFORGE_FFPROBE ||
 
 type UploadStatus = 'uploading' | 'completed';
 type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
+type AnalysisMode = 'fast_visual' | 'transcript_aware';
+type EditingStyle = 'clean' | 'cinematic' | 'social';
 
 interface UploadRecord {
   id: string;
@@ -58,12 +61,15 @@ interface MovieJob {
   durationMinutes: 10 | 15;
   quality: 'standard' | 'high';
   audioMode: 'original' | 'muted' | 'licensed-music';
+  analysisMode?: AnalysisMode;
+  editingStyle?: EditingStyle;
   copyrightSafe: boolean;
   status: JobStatus;
   stage: string;
   progress: number;
   createdAt: number;
   updatedAt: number;
+  completedAt?: number;
   error?: string;
   result?: Record<string, unknown>;
 }
@@ -155,6 +161,20 @@ function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function completedOutputExpiresAt(job: MovieJob): number {
+  return (job.completedAt || job.updatedAt) + OUTPUT_TTL_MS;
+}
+
+async function removeExpiredMovieJob(job: MovieJob): Promise<void> {
+  await Promise.all([
+    fs.promises.unlink(jobPath(job.id)).catch(() => undefined),
+    fs.promises.unlink(job.outputPath).catch(() => undefined),
+    fs.promises.rm(path.join(OUTPUT_DIR, `.${job.id}-work`), { recursive: true, force: true }),
+    fs.promises.unlink(path.join(UPLOAD_DIR, `.${job.uploadId}.analysis.json`)).catch(() => undefined),
+    fs.promises.unlink(path.join(UPLOAD_DIR, `.${job.uploadId}.analysis.npz`)).catch(() => undefined)
+  ]);
+}
+
 async function persistJob(job: MovieJob): Promise<void> {
   job.updatedAt = Date.now();
   const previous = jobWrites.get(job.id) || Promise.resolve();
@@ -200,6 +220,8 @@ async function startJob(job: MovieJob): Promise<void> {
     '--duration-minutes', String(job.durationMinutes),
     '--quality', job.quality,
     '--audio-mode', job.audioMode,
+    '--analysis-mode', job.analysisMode || 'fast_visual',
+    '--editing-style', job.editingStyle || 'clean',
     '--ffmpeg', FFMPEG,
     '--ffprobe', FFPROBE
   ];
@@ -232,17 +254,41 @@ async function startJob(job: MovieJob): Promise<void> {
     children.delete(job.id);
     if (job.status === 'failed') return;
     try {
-      const result = JSON.parse(stdout.trim()) as Record<string, unknown>;
+      const output = stdout.trim();
+      if (!output) {
+        const details = stderrTail.trim();
+        throw new Error(
+          details
+            ? `AI engine exited with code ${code ?? 'unknown'} without returning JSON. ${details.slice(-4000)}`
+            : `AI engine exited with code ${code ?? 'unknown'} without returning JSON output.`
+        );
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(output);
+      } catch (error) {
+        const details = stderrTail.trim() || safeError(error);
+        throw new Error(
+          `AI engine returned invalid JSON (exit code ${code ?? 'unknown'}). ${details.slice(-4000)}`
+        );
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new Error('AI engine returned an invalid JSON response object.');
+      }
+      const result = parsed as Record<string, unknown>;
       if (code !== 0 || result.success !== true || !fs.existsSync(job.outputPath)) {
         throw new Error(
           typeof result.error === 'string'
             ? result.error
-            : stderrTail.slice(-4000) || 'Movie rendering failed.'
+            : stderrTail.slice(-4000) ||
+              `Movie rendering failed (AI engine exit code ${code ?? 'unknown'}).`
         );
       }
       job.status = 'completed';
       job.stage = 'Complete';
       job.progress = 100;
+      job.completedAt = Date.now();
       job.result = result;
     } catch (error) {
       job.status = 'failed';
@@ -479,6 +525,8 @@ router.post('/process', async (req: Request, res: Response) => {
   const durationMinutes = Number(req.body?.durationMinutes);
   const qualityValue: unknown = req.body?.quality;
   const audioModeValue: unknown = req.body?.audioMode;
+  const analysisModeValue: unknown = req.body?.analysisMode ?? 'fast_visual';
+  const editingStyleValue: unknown = req.body?.editingStyle ?? 'clean';
   if (!isId(uploadId)) return res.status(400).json({ success: false, message: 'Invalid upload ID.' });
   if (durationMinutes !== 10 && durationMinutes !== 15) {
     return res.status(400).json({ success: false, message: 'Choose a 10- or 15-minute output.' });
@@ -493,8 +541,16 @@ router.post('/process', async (req: Request, res: Response) => {
   ) {
     return res.status(400).json({ success: false, message: 'Choose original audio, muted audio, or licensed music.' });
   }
+  if (analysisModeValue !== 'fast_visual' && analysisModeValue !== 'transcript_aware') {
+    return res.status(400).json({ success: false, message: 'Choose a supported analysis mode.' });
+  }
+  if (editingStyleValue !== 'clean' && editingStyleValue !== 'cinematic' && editingStyleValue !== 'social') {
+    return res.status(400).json({ success: false, message: 'Choose a supported editing style.' });
+  }
   const quality = qualityValue;
   const audioMode = audioModeValue;
+  const analysisMode: AnalysisMode = analysisModeValue;
+  const editingStyle: EditingStyle = editingStyleValue;
   if (req.body?.copyrightSafe !== undefined && typeof req.body.copyrightSafe !== 'boolean') {
     return res.status(400).json({ success: false, message: 'Copyright-safe mode must be a boolean.' });
   }
@@ -516,6 +572,8 @@ router.post('/process', async (req: Request, res: Response) => {
       durationMinutes: durationMinutes as 10 | 15,
       quality,
       audioMode,
+      analysisMode,
+      editingStyle,
       copyrightSafe,
       status: 'queued',
       stage: 'Queued',
@@ -538,6 +596,10 @@ router.get('/process/:jobId/status', async (req: Request, res: Response) => {
   try {
     const job = await readJob(jobId);
     if (!job) return res.status(404).json({ success: false, message: 'Processing job not found or expired.' });
+    if (job.status === 'completed' && completedOutputExpiresAt(job) <= Date.now()) {
+      await removeExpiredMovieJob(job);
+      return res.status(404).json({ success: false, message: 'Movie output expired after 20 minutes.' });
+    }
     return res.json({
       success: true,
       jobId,
@@ -547,6 +609,12 @@ router.get('/process/:jobId/status', async (req: Request, res: Response) => {
       error: job.error,
       copyrightSafe: job.copyrightSafe,
       durationMinutes: job.durationMinutes,
+      analysisMode: job.analysisMode || 'fast_visual',
+      editingStyle: job.editingStyle || 'clean',
+      expiresAt: job.status === 'completed' ? completedOutputExpiresAt(job) : null,
+      expiresInMinutes: job.status === 'completed'
+        ? Math.max(0, Math.ceil((completedOutputExpiresAt(job) - Date.now()) / 60_000))
+        : null,
       downloadUrl: job.status === 'completed' ? `/api/movie-maker/download/${jobId}` : null,
       result: job.status === 'completed' ? job.result : undefined,
       createdAt: job.createdAt,
@@ -563,6 +631,10 @@ router.get('/download/:jobId', async (req: Request, res: Response) => {
   if (!isId(jobId)) return res.status(400).json({ success: false, message: 'Invalid job ID.' });
   try {
     const job = await readJob(jobId);
+    if (job?.status === 'completed' && completedOutputExpiresAt(job) <= Date.now()) {
+      await removeExpiredMovieJob(job);
+      return res.status(404).json({ success: false, message: 'Movie output expired after 20 minutes.' });
+    }
     if (!job || job.status !== 'completed' || !fs.existsSync(job.outputPath)) {
       return res.status(404).json({ success: false, message: 'The finished movie is not available.' });
     }
@@ -605,7 +677,9 @@ async function recoverAndClean(startup = false): Promise<void> {
         job.outputPath !== path.join(OUTPUT_DIR, `${job.id}.mp4`) ||
         job.inputPath !== dataPath(job.uploadId)
       ) continue;
-      if (now - job.createdAt > JOB_TTL_MS) {
+      if (job.status === 'completed' && completedOutputExpiresAt(job) <= now) {
+        await removeExpiredMovieJob(job);
+      } else if (now - job.createdAt > JOB_TTL_MS) {
         await Promise.all([
           fs.promises.unlink(filePath).catch(() => undefined),
           fs.promises.unlink(path.join(OUTPUT_DIR, `${job.id}.mp4`)).catch(() => undefined),
@@ -675,7 +749,7 @@ async function recoverAndClean(startup = false): Promise<void> {
 startupRecovery = recoverAndClean(true).catch(error => {
   console.error('[MOVIE MAKER] Startup recovery failed:', safeError(error));
 });
-const cleanupTimer = setInterval(() => void recoverAndClean(false), 60 * 60 * 1000);
+const cleanupTimer = setInterval(() => void recoverAndClean(false), 30_000);
 cleanupTimer.unref();
 
 export default router;

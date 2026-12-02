@@ -18,6 +18,8 @@ interface ProcessedClip {
   score?: number;
   interestScore: number;
   captionCount: number;
+  editingStyle?: string;
+  filter?: string;
 
   mood?: string;
 
@@ -50,6 +52,7 @@ interface ProcessedClip {
 export class Upload {
 
   selectedFile: File | null = null;
+  editingStyle: 'clean' | 'cinematic' | 'social' = 'clean';
 
   isDragging = false;
 
@@ -70,7 +73,7 @@ export class Upload {
 
   jobId = '';
 
-  expiresInMinutes = 30;
+  expiresInMinutes = 20;
 
   processedVideoUrl = '';
   processedVideoFilename = '';
@@ -254,7 +257,7 @@ export class Upload {
     this.processing = true;
 
     this.successMessage =
-      'Upload complete! AI is finding the best moments and editing your clips...';
+      'Upload complete! Fast visual/audio mode is finding highlight moments and editing your clips...';
 
     this.errorMessage = '';
 
@@ -262,7 +265,10 @@ export class Upload {
 
     console.log('PROCESSING FUNCTION CALLED:', filename);
 
-    this.videoService.processVideo(filename).subscribe({
+    this.videoService.processVideo(filename, {
+      analysisMode: 'fast_visual',
+      editingStyle: this.editingStyle
+    }).subscribe({
 
       next: (response: any) => {
         console.log('AI PROCESSING RESPONSE:', response);
@@ -327,7 +333,7 @@ export class Upload {
           this.clips[0].filename;
 
         this.successMessage =
-          `${this.totalClips} highlight clip(s) are ready! 🎉`;
+          `${this.totalClips} highlight clip(s) are ready! They expire in ${this.expiresInMinutes} minutes. 🎉`;
 
         this.cdr.detectChanges();
       },
@@ -488,7 +494,7 @@ export class Upload {
         }, 1500);
 
         // Do not clear clips here.
-        // They remain available until the 30-minute expiry.
+        // They remain available until the 20-minute expiry.
       },
 
       error: (error: any) => {
@@ -523,6 +529,12 @@ export class Upload {
       ' ' +
       units[index]
     );
+  }
+
+  setEditingStyle(event: Event): void {
+    const style = (event.currentTarget as HTMLSelectElement).value;
+    this.editingStyle =
+      style === 'cinematic' || style === 'social' ? style : 'clean';
   }
 
   private clearResults(): void {

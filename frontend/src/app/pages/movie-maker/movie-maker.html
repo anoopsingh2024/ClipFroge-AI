@@ -5,7 +5,7 @@
     <header class="movie-heading">
       <span class="eyebrow">CLIPFORGE AI · LONG-FORM EDITING</span>
       <h1>AI Movie <span>Maker</span></h1>
-      <p>Turn a long video you own or are authorized to use into a story-led 10- or 15-minute summary.</p>
+      <p>Turn an authorized long video into a story-led 10- or 15-minute summary with fast visual editing.</p>
     </header>
 
     <section class="maker-card">
@@ -57,7 +57,16 @@
             <option value="licensed-music">Replace with catalog music</option>
           </select>
         </label>
+        <label class="setting">
+          <span>Editing template</span>
+          <select [value]="editingStyle" [disabled]="uploading || processing" (change)="setEditingStyle($event)">
+            <option value="clean">Clean professional</option>
+            <option value="cinematic">Cinematic</option>
+            <option value="social">Vibrant social</option>
+          </select>
+        </label>
       </div>
+      <p class="fast-mode-note">Fast visual/audio mode skips full speech transcription. Select a template for a clean grade, cinematic color, or vibrant social look.</p>
 
       <label class="copyright-toggle">
         <input type="checkbox" [checked]="copyrightSafe" [disabled]="uploading || processing" (change)="toggleCopyrightSafe($event)" />
@@ -105,7 +114,7 @@
         </div>
         <div class="progress-track"><div class="progress-fill" [style.width.%]="processingProgress"></div></div>
         <p>{{ currentStage || 'Waiting for an available processing worker' }}</p>
-        <small>Full-length speech analysis and video rendering time varies with source length, resolution, and available hardware.</small>
+        <small>Fast mode analyzes scene changes, motion, and audio without transcribing the full video.</small>
       </section>
 
       <div class="notice success" *ngIf="successMessage">{{ successMessage }}</div>
@@ -116,14 +125,14 @@
       <div class="result-copy">
         <span class="eyebrow">YOUR SUMMARY IS READY</span>
         <h2>{{ durationMinutes }} minutes, edited in sequence.</h2>
-        <p>Review the preview before sharing. AI scene and dialogue ranking can miss context, so check the finished edit.</p>
+        <p>Review the preview before sharing. This temporary server output expires in 20 minutes and is not saved to your device automatically.</p>
       </div>
       <video [src]="previewUrl" controls playsinline preload="metadata"></video>
       <button class="create-button" type="button" (click)="downloadMovie()">Download final MP4</button>
     </section>
 
     <footer class="privacy-note">
-      Uploads use resumable 8 MiB disk-backed chunks. Unfinished uploads expire after 24 hours; finished jobs and their source expire after 7 days.
+      Uploads use resumable 8 MiB disk-backed chunks. Unfinished uploads expire after 24 hours; generated output is temporary on the server and expires 20 minutes after completion.
     </footer>
   </div>
 </main>

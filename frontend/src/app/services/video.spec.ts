@@ -1,12 +1,12 @@
 import { TestBed } from '@angular/core/testing';
-import { provideHttpClient } from '@angular/common/http';
+import { HttpErrorResponse, provideHttpClient } from '@angular/common/http';
 import {
   HttpTestingController,
   provideHttpClientTesting
 } from '@angular/common/http/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { VideoService } from './video';
+import { movieMakerErrorMessage, VideoService } from './video';
 
 describe('VideoService', () => {
   let service: VideoService;
@@ -24,6 +24,47 @@ describe('VideoService', () => {
 
   it('should be created', () => {
     expect(service).toBeTruthy();
+  });
+
+  it('uses the structured backend error message', () => {
+    const error = new HttpErrorResponse({
+      error: { success: false, message: 'The upload is incomplete.' },
+      status: 409
+    });
+
+    expect(movieMakerErrorMessage(error, 'Fallback')).toBe('The upload is incomplete.');
+  });
+
+  it('starts short generation in fast visual mode with the selected template', () => {
+    service.processVideo('source.mp4', {
+      analysisMode: 'fast_visual',
+      editingStyle: 'social'
+    }).subscribe();
+
+    const request = http.expectOne(
+      `${service.API_URL}/process/source.mp4`
+    );
+    expect(request.request.body).toEqual({
+      analysisMode: 'fast_visual',
+      editingStyle: 'social'
+    });
+    request.flush({ success: true, clips: [] });
+  });
+
+  it('handles empty or invalid JSON responses without showing parser errors', () => {
+    const emptyResponse = new HttpErrorResponse({
+      error: null,
+      status: 500
+    });
+    const invalidJsonResponse = new HttpErrorResponse({
+      error: new SyntaxError('Unexpected end of JSON input'),
+      status: 500
+    });
+
+    expect(movieMakerErrorMessage(emptyResponse, 'Backend returned no usable response.'))
+      .toBe('Backend returned no usable response.');
+    expect(movieMakerErrorMessage(invalidJsonResponse, 'Backend returned no usable response.'))
+      .toBe('Backend returned no usable response.');
   });
 
   it('sends each movie upload chunk with its upload ID and integrity hash', () => {

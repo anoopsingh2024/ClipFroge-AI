@@ -12,10 +12,31 @@ const netlifyDeployPreviewOrigin =
   /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?--clipfroge-ai\.netlify\.app$/i;
 
 function isAllowedOrigin(origin: string): boolean {
-  return (
-    allowedOrigins.has(origin) ||
-    netlifyDeployPreviewOrigin.test(origin)
-  );
+  if (allowedOrigins.has(origin)) {
+    return true;
+  }
+
+  if (netlifyDeployPreviewOrigin.test(origin)) {
+    return true;
+  }
+
+  try {
+    const url = new URL(origin);
+
+    // Allow Angular frontend on local IPv4 network.
+    const isLocalNetworkIP =
+      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(url.hostname) ||
+      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(url.hostname) ||
+      /^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(url.hostname);
+
+    return (
+      isLocalNetworkIP &&
+      url.protocol === 'http:' &&
+      url.port === '4200'
+    );
+  } catch {
+    return false;
+  }
 }
 
 export const corsMiddleware: RequestHandler = cors({
@@ -26,6 +47,7 @@ export const corsMiddleware: RequestHandler = cors({
 
     return callback(new Error('Origin is not allowed.'));
   },
+
   methods: [
     'GET',
     'POST',
@@ -34,6 +56,7 @@ export const corsMiddleware: RequestHandler = cors({
     'DELETE',
     'OPTIONS'
   ],
+
   allowedHeaders: [
     'Content-Type',
     'Authorization',
@@ -42,6 +65,7 @@ export const corsMiddleware: RequestHandler = cors({
     'X-Chunk-Index',
     'X-Chunk-SHA256'
   ],
+
   optionsSuccessStatus: 204,
   credentials: true,
   maxAge: 86400

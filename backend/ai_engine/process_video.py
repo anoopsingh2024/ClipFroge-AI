@@ -12,7 +12,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from faster_whisper import WhisperModel
 
 # ============================================================
 # CLIPFORGE AI - AUTO HIGHLIGHTS + MUSIC + FILTERS + ANIMATION
@@ -462,6 +461,8 @@ def score_candidates(duration, timeline):
 def transcribe_selected_clips(video_path, clips, has_audio):
     if not has_audio or not clips:
         return [], "none"
+    from faster_whisper import WhisperModel
+
     log(f"Loading Whisper model: {WHISPER_MODEL_NAME}")
     model = WhisperModel(WHISPER_MODEL_NAME, device="cpu", compute_type="int8")
     transcript, language = [], "unknown"
@@ -591,13 +592,19 @@ def analyze_profile(video_path):
     }
 
 
-def choose_visual_treatment(profile, interest_score, mood):
+def choose_visual_treatment(profile, interest_score, mood, editing_style):
     """Choose one restrained grade and a few mood-appropriate effects."""
     brightness = profile["brightness"]
     saturation = profile["saturation"]
     contrast = profile["contrast"]
 
-    if mood == "funny":
+    if editing_style == "clean":
+        filter_name = "clean_creator"
+        effects = ["fade_in_out", "smooth_zoom_in"]
+    elif editing_style == "social":
+        filter_name = "vibrant"
+        effects = ["dynamic_punch_in", "light_leak"]
+    elif mood == "funny":
         filter_name = "vibrant" if saturation < 125 else "clean_creator"
         effects = ["dynamic_punch_in", "subtle_shake"]
     elif mood == "motivational":
@@ -798,7 +805,10 @@ def choose_music_track(mood):
     return None, None
 
 
-def render_clip(input_path, clip, index, transcript, profile, timeline, output_dir, has_audio):
+def render_clip(
+    input_path, clip, index, transcript, profile, timeline, output_dir, has_audio,
+    editing_style
+):
     stem = Path(input_path).stem
     clip_name = f"{stem}-highlight-{index:02d}.mp4"
     output_path = output_dir / clip_name
@@ -810,7 +820,7 @@ def render_clip(input_path, clip, index, transcript, profile, timeline, output_d
 
     mood = classify_mood(transcript, clip, timeline)
     filter_name, effects = choose_visual_treatment(
-        profile, clip["interestScore"], mood
+        profile, clip["interestScore"], mood, editing_style
     )
     music_path, music_info = choose_music_track(mood)
     caption_count = create_ass_captions(transcript, clip["start"], clip["end"], ass_path)
@@ -905,6 +915,7 @@ def render_clip(input_path, clip, index, transcript, profile, timeline, output_d
         "autoEdited": True,
         "framing": "9:16-blurred-background-with-fitted-foreground",
         "filter": filter_name,
+        "editingStyle": editing_style,
         "backgroundStyle": background_name,
         "backgroundColors": [background_color_start, background_color_end],
         "selectedEffects": effects,
@@ -919,7 +930,7 @@ def render_clip(input_path, clip, index, transcript, profile, timeline, output_d
     }
 
 
-def process_video(input_path):
+def process_video(input_path, analysis_mode="fast_visual", editing_style="clean"):
     global PROCESS_DEADLINE
     started = time.monotonic()
     input_path = Path(input_path).resolve()
@@ -962,7 +973,10 @@ def process_video(input_path):
             "in backend/.env (for example, CLIPFORGE_MIN_SCORE=10)."
         )
 
-    transcript, language = transcribe_selected_clips(input_path, clips, has_audio)
+    if analysis_mode == "transcript_aware":
+        transcript, language = transcribe_selected_clips(input_path, clips, has_audio)
+    else:
+        transcript, language = [], "fast_visual"
     for clip in clips:
         text_for_clip = " ".join(
             seg.get("text", "") for seg in transcript
@@ -983,13 +997,15 @@ def process_video(input_path):
         check_deadline()
         log(f"Rendering {index}/{len(clips)}: {clip['start']:.1f}-{clip['end']:.1f}s score={clip['interestScore']}")
         rendered.append(render_clip(
-            input_path, clip, index, transcript, profile, timeline, OUTPUT_DIR, has_audio
+            input_path, clip, index, transcript, profile, timeline, OUTPUT_DIR, has_audio,
+            editing_style
         ))
 
     check_deadline()
     PROCESS_DEADLINE = None
     return {
         "success": True, "language": language, "duration": round(duration, 2),
+        "analysisMode": analysis_mode, "editingStyle": editing_style,
         "hasAudio": has_audio, "sceneChangesDetected": len(scenes),
         "totalClips": len(rendered), "maxClips": MAX_CLIPS, "clips": rendered,
         "timeline": timeline, "videoProfile": profile,
@@ -1017,9 +1033,17 @@ def main():
     parser = argparse.ArgumentParser(description="ClipForge AI video highlight editor")
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=False)
+    parser.add_argument(
+        "--analysis-mode", choices=["fast_visual", "transcript_aware"],
+        default="fast_visual"
+    )
+    parser.add_argument(
+        "--editing-style", choices=["clean", "cinematic", "social"],
+        default="clean"
+    )
     args = parser.parse_args()
     try:
-        result = process_video(args.input)
+        result = process_video(args.input, args.analysis_mode, args.editing_style)
         print(json.dumps(result, ensure_ascii=False))
     except Exception as error:
         log("AI PROCESSING FAILED: " + str(error))

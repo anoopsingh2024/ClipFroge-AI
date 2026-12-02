@@ -74,13 +74,25 @@
       </button>
     </div>
 
+    <section class="editing-settings" aria-label="Clip editing settings">
+      <label>
+        <span>Editing template</span>
+        <select [value]="editingStyle" [disabled]="uploading || processing" (change)="setEditingStyle($event)">
+          <option value="clean">Clean professional</option>
+          <option value="cinematic">Cinematic</option>
+          <option value="social">Vibrant social</option>
+        </select>
+      </label>
+      <p>Fast visual/audio analysis skips slow speech transcription. Finished clips stay on the server for 20 minutes; they are not saved to your device unless you download them.</p>
+    </section>
+
     <!-- Processing Status -->
     <div class="processing-card" *ngIf="processing">
       <div class="processing-spinner"></div>
 
       <div>
         <h3>AI is finding your best moments...</h3>
-        <p>Analyzing speech, audio, visual motion and scene changes.</p>
+        <p>Analyzing audio, visual motion and scene changes in fast mode.</p>
         <p>Automatically creating vertical 9:16 clips.</p>
         <p>Please keep this page open.</p>
       </div>
@@ -209,6 +221,10 @@
               <div class="clip-meta">
                 <span>💬 {{ clip.captionCount || 0 }} Captions</span>
                 <span>📱 9:16 Vertical</span>
+              </div>
+              <div class="clip-meta" *ngIf="clip.filter || clip.editingStyle">
+                <span>✨ {{ clip.editingStyle || editingStyle }}</span>
+                <span>{{ clip.filter || 'Clean grade' }}</span>
               </div>
 
               <!-- Mood and Music -->

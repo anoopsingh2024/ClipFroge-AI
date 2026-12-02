@@ -4,7 +4,7 @@ import { HttpEventType } from '@angular/common/http';
 import { RouterLink } from '@angular/router';
 import { interval, startWith, Subscription, switchMap } from 'rxjs';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { VideoService } from '../../services/video';
+import { movieMakerErrorMessage, VideoService } from '../../services/video';
 
 interface UploadSession {
   uploadId: string;
@@ -37,6 +37,7 @@ export class MovieMaker {
   durationMinutes: 10 | 15 = 10;
   quality: 'standard' | 'high' = 'standard';
   audioMode: 'original' | 'muted' | 'licensed-music' = 'original';
+  editingStyle: 'clean' | 'cinematic' | 'social' = 'clean';
   copyrightSafe = false;
   currentStage = '';
   processingProgress = 0;
@@ -172,6 +173,12 @@ export class MovieMaker {
     else if (!this.copyrightSafe) this.audioMode = 'original';
   }
 
+  setEditingStyle(event: Event): void {
+    const style = (event.currentTarget as HTMLSelectElement).value;
+    this.editingStyle =
+      style === 'cinematic' || style === 'social' ? style : 'clean';
+  }
+
   async uploadAndCreate(): Promise<void> {
     if (!this.selectedFile || this.uploading || this.processing) return;
     this.errorMessage = '';
@@ -241,7 +248,7 @@ export class MovieMaker {
       this.uploading = false;
       this.paused = false;
       this.currentChunkBytes = 0;
-      this.errorMessage = error instanceof Error ? error.message : 'Upload failed. Resume to continue safely.';
+      this.errorMessage = movieMakerErrorMessage(error, 'Upload failed. Resume to continue safely.');
     }
   }
 
@@ -285,7 +292,9 @@ export class MovieMaker {
         durationMinutes: this.durationMinutes,
         quality: this.quality,
         audioMode: this.audioMode,
-        copyrightSafe: this.copyrightSafe
+        copyrightSafe: this.copyrightSafe,
+        analysisMode: 'fast_visual',
+        editingStyle: this.editingStyle
       }).toPromise();
       if (!response?.success || !response.jobId) {
         throw new Error(response?.message || 'Unable to start AI movie creation.');
@@ -298,7 +307,7 @@ export class MovieMaker {
       this.successMessage = '';
       this.pollJob();
     } catch (error) {
-      this.errorMessage = error instanceof Error ? error.message : 'Unable to start AI movie creation.';
+      this.errorMessage = movieMakerErrorMessage(error, 'Unable to start AI movie creation.');
     }
   }
 
@@ -323,7 +332,13 @@ export class MovieMaker {
         if (status.status === 'completed') {
           this.processing = false;
           this.previewUrl = this.videoService.getMovieDownloadUrl(this.jobId);
-          this.successMessage = 'Your AI movie summary is ready to preview and download.';
+          const warnings: unknown = status.result?.analysis?.warnings;
+          const warning = Array.isArray(warnings)
+            ? warnings.find((item): item is string => typeof item === 'string')
+            : undefined;
+          this.successMessage = warning
+            ? `Your AI movie summary is ready to preview. It expires in 20 minutes. ${warning}`
+            : 'Your AI movie summary is ready to preview. It expires in 20 minutes.';
           this.jobPolling?.unsubscribe();
         } else if (status.status === 'failed') {
           this.processing = false;
@@ -333,7 +348,10 @@ export class MovieMaker {
       },
       error: error => {
         this.processing = false;
-        this.errorMessage = error?.error?.message || 'Lost connection to the processing job. Refresh the job status to retry.';
+        this.errorMessage = movieMakerErrorMessage(
+          error,
+          'Lost connection to the processing job. Refresh the job status to retry.'
+        );
         this.jobPolling?.unsubscribe();
       }
     });
