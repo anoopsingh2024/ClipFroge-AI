@@ -708,6 +708,7 @@ async function runPython(
         env: {
           ...process.env,
           PATH: `${ffmpegDirectory}${path.delimiter}${process.env.PATH || ''}`,
+          PYTHONUTF8: '1',
           CLIPFORGE_FFMPEG: FFMPEG_PATH,
           CLIPFORGE_FFPROBE: FFPROBE_PATH
         }

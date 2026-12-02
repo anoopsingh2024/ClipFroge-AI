@@ -38,6 +38,8 @@ class MovieMakerFilterGraphTests(unittest.TestCase):
         self.assertIn("acrossfade", graph)
         self.assertIn("[0:a:0]", graph)
         self.assertIn("[1:a:0]", graph)
+        self.assertIn("aresample=48000:async=1:first_pts=0", graph)
+        self.assertIn("atrim=duration=30.350000", graph)
 
     def test_editing_style_adds_a_clean_professional_grade(self):
         graph = make_filter_graph(

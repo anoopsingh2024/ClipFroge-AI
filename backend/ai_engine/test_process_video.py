@@ -1,12 +1,84 @@
 import unittest
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import process_video
 
 
 class FastVisualProcessingTests(unittest.TestCase):
+    def test_stdio_uses_utf8_without_replacing_headline_output(self):
+        stdout = Mock()
+        stderr = Mock()
+        with (
+            patch.object(process_video.sys, "stdout", stdout),
+            patch.object(process_video.sys, "stderr", stderr),
+        ):
+            process_video.configure_stdio()
+
+        stdout.reconfigure.assert_called_once_with(encoding="utf-8", errors="strict")
+        stderr.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+
+    def test_frame_sampling_uses_media_time_not_nominal_frame_rate(self):
+        capture = Mock()
+        frame = object()
+        capture.read.return_value = (True, frame)
+        capture.get.return_value = 525.0
+
+        ok, result, actual_time = process_video.read_frame_at_time(capture, 0.5)
+
+        self.assertTrue(ok)
+        self.assertIs(result, frame)
+        self.assertEqual(actual_time, 0.525)
+        capture.set.assert_called_once_with(process_video.cv2.CAP_PROP_POS_MSEC, 500.0)
+
+    def test_speech_words_extend_nearby_clip_edges_with_padding(self):
+        clips = [{"start": 10.0, "end": 50.0, "duration": 40.0}]
+        transcript = [{
+            "words": [
+                {"start": 10.1, "end": 11.0, "text": "first"},
+                {"start": 49.0, "end": 49.9, "text": "last"},
+            ]
+        }]
+
+        process_video.refine_clip_boundaries(clips, transcript, 60.0)
+
+        self.assertAlmostEqual(clips[0]["start"], 9.9)
+        self.assertAlmostEqual(clips[0]["end"], 50.1)
+        self.assertAlmostEqual(clips[0]["duration"], 40.2)
+
+    def test_speech_boundary_padding_cannot_exceed_clip_duration_limit(self):
+        clips = [{"start": 0.0, "end": 60.0, "duration": 60.0}]
+        transcript = [{
+            "words": [
+                {"start": 0.1, "end": 1.0, "text": "first"},
+                {"start": 59.0, "end": 59.9, "text": "last"},
+            ]
+        }]
+
+        process_video.refine_clip_boundaries(clips, transcript, 60.0)
+
+        self.assertEqual(clips[0], {"start": 0.0, "end": 60.0, "duration": 60.0})
+
+    def test_rendered_audio_timing_is_verified(self):
+        streams = [
+            {"codec_type": "video", "start_time": "0", "duration": "30"},
+            {"codec_type": "audio", "start_time": "0", "duration": "30"},
+        ]
+        with patch.object(
+            process_video, "probe_streams",
+            return_value=({"streams": streams, "format": {"duration": "30"}}, streams[0], True),
+        ):
+            process_video.validate_clip_sync(Path("aligned.mp4"))
+
+        streams[1]["start_time"] = "0.5"
+        with patch.object(
+            process_video, "probe_streams",
+            return_value=({"streams": streams, "format": {"duration": "30"}}, streams[0], True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "timing differs"):
+                process_video.validate_clip_sync(Path("misaligned.mp4"))
+
     def test_fast_mode_skips_transcription_and_passes_selected_style(self):
         clip = {
             "start": 10.0,
@@ -72,12 +144,13 @@ class FastVisualProcessingTests(unittest.TestCase):
             process_video.audio_level(1.1, "Voice volume")
 
     def test_headline_uses_transcribed_content_in_hinglish(self):
-        headline, source = process_video.create_viral_headline(
-            [{"start": 10, "end": 18, "text": "The secret to building better habits is starting small."}],
-            {"start": 0, "end": 30},
-            [],
-            "habits-video.mp4",
-        )
+        with patch.object(process_video, "emoji_font_available", return_value=True):
+            headline, source = process_video.create_viral_headline(
+                [{"start": 10, "end": 18, "text": "The secret to building better habits is starting small."}],
+                {"start": 0, "end": 30},
+                [],
+                "habits-video.mp4",
+            )
 
         self.assertIn("secret", headline)
         self.assertRegex(headline, r"[😳😱🤯👀]")

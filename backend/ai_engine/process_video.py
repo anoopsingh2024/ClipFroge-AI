@@ -262,6 +262,11 @@ def log(message):
     print(message, file=sys.stderr, flush=True)
 
 
+def configure_stdio():
+    sys.stdout.reconfigure(encoding="utf-8", errors="strict")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
 def check_deadline():
     if PROCESS_DEADLINE is not None and time.monotonic() >= PROCESS_DEADLINE:
         raise TimeoutError("ClipForge processing time limit reached.")
@@ -305,6 +310,16 @@ def get_video_duration(video_path):
     if not math.isfinite(duration) or duration <= 0:
         raise RuntimeError("Could not determine video duration.")
     return duration
+
+
+def read_frame_at_time(capture, seconds):
+    capture.set(cv2.CAP_PROP_POS_MSEC, seconds * 1000)
+    ok, frame = capture.read()
+    if not ok:
+        return False, None, seconds
+    position_ms = capture.get(cv2.CAP_PROP_POS_MSEC)
+    actual_time = position_ms / 1000 if math.isfinite(position_ms) and position_ms > 0 else seconds
+    return True, frame, actual_time
 
 
 def normalized(values):
@@ -355,8 +370,6 @@ def analyze_visual_motion(video_path, duration):
     cap = cv2.VideoCapture(str(video_path), cv2.CAP_FFMPEG)
     if not cap.isOpened():
         raise RuntimeError("OpenCV could not open the input video.")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     count = int(math.ceil(duration))
     motion = [0.0] * count
     previous = None
@@ -364,16 +377,14 @@ def analyze_visual_motion(video_path, duration):
     try:
         for sec in range(0, count, step):
             check_deadline()
-            frame_no = min(int(sec * fps), max(0, total_frames - 1))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
-            ok, frame = cap.read()
+            ok, frame, actual_time = read_frame_at_time(cap, sec)
             if not ok:
                 continue
             gray = cv2.cvtColor(cv2.resize(frame, (160, 90)), cv2.COLOR_BGR2GRAY)
             score = 0.0 if previous is None else float(cv2.absdiff(gray, previous).mean())
-            for offset in range(step):
-                if sec + offset < count:
-                    motion[sec + offset] = score
+            first_bin = max(0, int(actual_time))
+            for offset in range(first_bin, min(count, first_bin + step)):
+                motion[offset] = score
             previous = gray
     finally:
         cap.release()
@@ -384,21 +395,17 @@ def detect_scenes(video_path, duration):
     cap = cv2.VideoCapture(str(video_path), cv2.CAP_FFMPEG)
     if not cap.isOpened():
         return []
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     step = 8 if duration >= 600 else 5
-    interval = max(1, int(fps * step))
     previous, markers = None, []
     try:
-        for frame_no in range(0, max(total, 1), interval):
+        for sample_time in range(0, int(math.ceil(duration)), step):
             check_deadline()
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
-            ok, frame = cap.read()
+            ok, frame, actual_time = read_frame_at_time(cap, sample_time)
             if not ok:
                 continue
             gray = cv2.cvtColor(cv2.resize(frame, (96, 54)), cv2.COLOR_BGR2GRAY)
             if previous is not None and cv2.absdiff(gray, previous).mean() > 32:
-                markers.append(frame_no / fps)
+                markers.append(actual_time)
             previous = gray
     finally:
         cap.release()
@@ -559,6 +566,7 @@ def transcribe_selected_clips(video_path, clips, has_audio):
                 FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", str(clip["start"]), "-i", str(video_path),
                 "-t", str(clip["duration"]), "-vn", "-ac", "1", "-ar", "16000",
+                "-af", "aresample=16000:async=1:first_pts=0",
                 "-c:a", "pcm_s16le", str(wav_path)
             ])
             segments, info = model.transcribe(
@@ -567,6 +575,7 @@ def transcribe_selected_clips(video_path, clips, has_audio):
                 task="transcribe",
                 word_timestamps=True,
                 vad_filter=True,
+                vad_parameters={"speech_pad_ms": 200},
                 beam_size=5,
                 temperature=0.0,
                 condition_on_previous_text=True,
@@ -589,6 +598,61 @@ def transcribe_selected_clips(video_path, clips, has_audio):
         finally:
             wav_path.unlink(missing_ok=True)
     return transcript, language
+
+
+def refine_clip_boundaries(clips, transcript, source_duration):
+    try:
+        padding = float(os.environ.get("CLIPFORGE_SPEECH_PADDING_SECONDS", "0.2"))
+    except ValueError as exc:
+        raise RuntimeError("CLIPFORGE_SPEECH_PADDING_SECONDS must be between 0 and 1.") from exc
+    if not math.isfinite(padding) or not 0 <= padding <= 1:
+        raise RuntimeError("CLIPFORGE_SPEECH_PADDING_SECONDS must be between 0 and 1.")
+
+    for clip in clips:
+        words = [
+            word
+            for segment in transcript
+            for word in segment.get("words", [])
+            if math.isfinite(float(word.get("start", math.nan)))
+            and math.isfinite(float(word.get("end", math.nan)))
+            and float(word["end"]) > float(word["start"])
+            and float(word["end"]) > clip["start"]
+            and float(word["start"]) < clip["end"]
+        ]
+        if not words:
+            log(
+                f"Speech boundary refinement skipped for "
+                f"{clip['start']:.3f}-{clip['end']:.3f}s: no word timestamps."
+            )
+            continue
+
+        first_word = min(words, key=lambda word: float(word["start"]))
+        last_word = max(words, key=lambda word: float(word["end"]))
+        start = clip["start"]
+        end = clip["end"]
+        if float(first_word["start"]) - start <= 0.75:
+            start = max(0.0, float(first_word["start"]) - padding)
+        if end - float(last_word["end"]) <= 0.75:
+            end = min(source_duration, float(last_word["end"]) + padding)
+
+        duration = end - start
+        if start < clip["start"] or end > clip["end"]:
+            if MIN_CLIP_DURATION <= duration <= MAX_CLIP_DURATION:
+                previous = (clip["start"], clip["end"])
+                clip["start"], clip["end"] = start, end
+                clip["duration"] = duration
+                log(
+                    f"Speech boundary refinement: "
+                    f"{previous[0]:.3f}-{previous[1]:.3f}s -> "
+                    f"{start:.3f}-{end:.3f}s "
+                    f"(padding={padding:.2f}s; word timestamps)."
+                )
+            else:
+                log(
+                    f"Speech boundary refinement skipped: adjusted duration "
+                    f"{duration:.3f}s is outside {MIN_CLIP_DURATION:.0f}-"
+                    f"{MAX_CLIP_DURATION:.0f}s."
+                )
 
 
 def ass_time(seconds):
@@ -685,6 +749,8 @@ def emoji_font_available():
             [matcher, "Noto Color Emoji", "-f", "%{file}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
             check=False,
         )
@@ -952,6 +1018,38 @@ def is_valid_audio_file(path):
         return False
 
 
+def validate_clip_sync(path):
+    data, video_stream, has_audio = probe_streams(path)
+    if not has_audio:
+        log(f"[SYNC] {path.name}: rendered without audio.")
+        return
+    audio_stream = next(
+        stream for stream in data["streams"]
+        if stream.get("codec_type") == "audio"
+    )
+    video_start = float(video_stream.get("start_time") or 0)
+    audio_start = float(audio_stream.get("start_time") or 0)
+    video_duration = float(
+        video_stream.get("duration") or data.get("format", {}).get("duration") or 0
+    )
+    audio_duration = float(
+        audio_stream.get("duration") or data.get("format", {}).get("duration") or 0
+    )
+    start_delta = abs(video_start - audio_start)
+    duration_delta = abs(video_duration - audio_duration)
+    log(
+        f"[SYNC] {path.name}: video_start={video_start:.6f}s, "
+        f"audio_start={audio_start:.6f}s, start_delta={start_delta:.6f}s, "
+        f"video_duration={video_duration:.3f}s, "
+        f"audio_duration={audio_duration:.3f}s."
+    )
+    if start_delta > (1 / 24) + 0.02 or duration_delta > 0.12:
+        raise RuntimeError(
+            f"Rendered audio/video timing differs in {path.name} "
+            f"(start delta {start_delta:.3f}s, duration delta {duration_delta:.3f}s)."
+        )
+
+
 def choose_music_track(mood):
     """
     Prefer eligible tracks from catalog.json.
@@ -1098,7 +1196,7 @@ def render_clip(
     foreground_filters = [FILTER_PRESETS[filter_name]]
     foreground_filters.extend(build_effect_filters(effects, duration, mood))
     video_chain = (
-        f"[0:v]{','.join(foreground_filters)},"
+        f"[0:v]setpts=PTS-STARTPTS,fps=24,{','.join(foreground_filters)},"
         f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
         f"zoompan=z='{zoom}':"
@@ -1121,10 +1219,12 @@ def render_clip(
 
     if has_audio and music_path:
         audio_chain = (
-            f"[0:a:0]atrim=duration={duration},asetpts=PTS-STARTPTS,"
-            f"aresample=44100,volume={voice_volume:.3f}[voice];"
-            f"[{music_input_index}:a:0]atrim=duration={duration},asetpts=PTS-STARTPTS,"
-            f"aresample=44100,volume={music_volume:.3f},"
+            f"[0:a:0]aresample=44100:async=1:first_pts=0,"
+            f"atrim=duration={duration},asetpts=PTS-STARTPTS,"
+            f"volume={voice_volume:.3f}[voice];"
+            f"[{music_input_index}:a:0]aresample=44100:async=1:first_pts=0,"
+            f"atrim=duration={duration},asetpts=PTS-STARTPTS,"
+            f"volume={music_volume:.3f},"
             "afade=t=in:st=0:d=1.0,"
             f"afade=t=out:st={max(0.0, duration - 2.0)}:d=2.0[musicin];"
             "[voice]asplit=2[voicekey][voicemix];"
@@ -1135,14 +1235,18 @@ def render_clip(
         command += ["-filter_complex", video_chain + ";" + audio_chain,
                     "-map", "[vout]", "-map", "[aout]"]
     elif has_audio:
-        command += [
-            "-filter_complex", video_chain, "-map", "[vout]", "-map", "0:a:0",
-            "-af", f"volume={voice_volume:.3f},alimiter=limit=0.95"
-        ]
+        audio_chain = (
+            f"[0:a:0]aresample=44100:async=1:first_pts=0,"
+            f"atrim=duration={duration},asetpts=PTS-STARTPTS,"
+            f"volume={voice_volume:.3f},alimiter=limit=0.95[aout]"
+        )
+        command += ["-filter_complex", video_chain + ";" + audio_chain,
+                    "-map", "[vout]", "-map", "[aout]"]
     elif music_path:
         audio_chain = (
-            f"[{music_input_index}:a:0]atrim=duration={duration},asetpts=PTS-STARTPTS,"
-            f"aresample=44100,volume={music_volume:.3f},afade=t=in:st=0:d=1.0,"
+            f"[{music_input_index}:a:0]aresample=44100:async=1:first_pts=0,"
+            f"atrim=duration={duration},asetpts=PTS-STARTPTS,"
+            f"volume={music_volume:.3f},afade=t=in:st=0:d=1.0,"
             f"afade=t=out:st={max(0.0, duration - 2.0)}:d=2.0,"
             "alimiter=limit=0.95[aout]"
         )
@@ -1164,6 +1268,7 @@ def render_clip(
 
     if not output_path.exists() or output_path.stat().st_size == 0:
         raise RuntimeError(f"FFmpeg did not create output clip: {clip_name}")
+    validate_clip_sync(output_path)
 
     return {
         "filename": clip_name, "path": f"/outputs/{clip_name}",
@@ -1219,7 +1324,19 @@ def process_video(
     if not input_path.is_file():
         raise RuntimeError("Input video not found: " + str(input_path))
 
-    _, _, has_audio = probe_streams(input_path)
+    source_info, video_stream, has_audio = probe_streams(input_path)
+    audio_stream = next(
+        (stream for stream in source_info.get("streams", [])
+         if stream.get("codec_type") == "audio"),
+        None,
+    )
+    log(
+        "Source timing: "
+        f"video_start={float(video_stream.get('start_time') or 0):.6f}s, "
+        f"fps_avg={video_stream.get('avg_frame_rate', 'unknown')}, "
+        f"fps_nominal={video_stream.get('r_frame_rate', 'unknown')}, "
+        f"audio_start={float(audio_stream.get('start_time') or 0) if audio_stream else 0:.6f}s."
+    )
     duration = get_video_duration(input_path)
     if duration < MIN_CLIP_DURATION:
         raise RuntimeError(f"Source video must be at least {MIN_CLIP_DURATION:.0f} seconds.")
@@ -1252,6 +1369,7 @@ def process_video(
 
     if analysis_mode == "transcript_aware":
         transcript, language = transcribe_selected_clips(input_path, clips, has_audio)
+        refine_clip_boundaries(clips, transcript, duration)
     else:
         transcript, language = [], "fast_visual"
     for clip in clips:
@@ -1303,6 +1421,7 @@ def process_video(
 
 
 def main():
+    configure_stdio()
     parser = argparse.ArgumentParser(description="ClipForge AI video highlight editor")
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=False)

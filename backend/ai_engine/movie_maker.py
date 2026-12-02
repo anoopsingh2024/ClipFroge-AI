@@ -76,6 +76,15 @@ def probe(path, ffprobe):
         (stream for stream in data.get("streams", []) if stream.get("codec_type") == "audio"),
         None,
     )
+    print(
+        "[SYNC] "
+        f"{path.name}: video_start={float(video.get('start_time') or 0):.6f}s, "
+        f"video_fps={video.get('avg_frame_rate', 'unknown')}, "
+        f"audio_start={float(audio.get('start_time') or 0) if audio else 0:.6f}s, "
+        f"duration={duration:.3f}s",
+        file=sys.stderr,
+        flush=True,
+    )
     return duration, width, height, has_audio, video.get("codec_name"), audio.get("codec_name") if audio else None
 
 
@@ -471,8 +480,9 @@ def make_filter_graph(
         if audio_mode != "licensed-music":
             if audio_mode == "original" and has_audio:
                 graph.append(
-                    f"[{index}:a:0]aresample=48000,"
+                    f"[{index}:a:0]aresample=48000:async=1:first_pts=0,"
                     f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    f"atrim=duration={segment_duration:.6f},"
                     f"asetpts=PTS-STARTPTS[a{index}]"
                 )
             else:
@@ -505,7 +515,7 @@ def make_filter_graph(
     )
     if audio_mode == "licensed-music":
         graph.append(
-            f"[{music_index}:a:0]volume=0.18,aresample=48000,"
+            f"[{music_index}:a:0]aresample=48000:async=1:first_pts=0,volume=0.18,"
             f"atrim=duration={target:.6f},asetpts=PTS-STARTPTS,"
             f"afade=t=in:st=0:d=1,afade=t=out:st={max(0, target - 1):.6f}:d=1[aout]"
         )
