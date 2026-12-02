@@ -165,7 +165,7 @@
 
 .editing-settings {
   display: grid;
-  grid-template-columns: minmax(200px, 280px) 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   align-items: end;
   gap: 16px;
   margin-top: 20px;
@@ -192,11 +192,38 @@
     font: inherit;
   }
 
+  .volume-setting {
+    input {
+      width: 100%;
+      accent-color: #9d6cff;
+    }
+  }
+
+  .settings-note {
+    align-self: center;
+    grid-column: 1 / -1;
+  }
+
   p {
     margin: 0;
     color: #858590;
     font-size: 11px;
     line-height: 1.6;
+  }
+
+  .settings-note p + p {
+    margin-top: 6px;
+  }
+
+  audio {
+    display: block;
+    width: min(100%, 440px);
+    height: 38px;
+    margin: 10px 0;
+  }
+
+  .catalog-error {
+    color: #ff9a9a;
   }
 }
 
@@ -571,6 +598,46 @@
   &:hover:not(:disabled) {
     transform: translateY(-2px);
     box-shadow: 0 8px 20px rgba(124, 58, 237, 0.3);
+  }
+
+  .download-all-btn {
+    display: block;
+    width: min(100%, 340px);
+    margin: 18px 0;
+    padding: 14px 18px;
+    border: 1px solid #8758d8;
+    border-radius: 10px;
+    background: #211737;
+    color: #e8d9ff;
+    font-weight: 700;
+    cursor: pointer;
+
+    &:disabled {
+      opacity: .55;
+      cursor: wait;
+    }
+  }
+
+  .download-status {
+    margin: 12px 0;
+    color: #c9b5ed;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+
+  .download-progress-track {
+    width: min(100%, 420px);
+    height: 5px;
+    margin-bottom: 8px;
+    overflow: hidden;
+    border-radius: 10px;
+    background: #29202e;
+  }
+
+  .download-progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #7c3aed, #c084fc);
+    transition: width .15s linear;
   }
 
   &:disabled {

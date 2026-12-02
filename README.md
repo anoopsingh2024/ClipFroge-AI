@@ -1,24 +1,28 @@
 # ClipFroge-AI
 
-## Video rendering configuration
+## Short-video rendering
 
-The AI renderer keeps the original 9:16 composition and applies the selected
-grade and effects only to the final foreground/background composition. The
-foreground remains a separate sharp layer while the fitted background receives
-the stronger blur.
+The highlight renderer fits the original video into a centered 9:16 portrait,
+16:9 landscape, or 1:1 square canvas without stretching or cropping it. Any
+unused canvas area is pure black (`#000000`); the renderer does not create a
+blurred or duplicated background. The selected grade and effects are applied
+to the source video before it is padded, so color adjustments cannot tint the
+black canvas. Existing API clients continue to get 9:16 output by default.
 
-Optional environment variables:
-
-```env
-CLIPFORGE_BACKGROUND_BLUR=35
-CLIPFORGE_BACKGROUND_BLUR_PASSES=2
-CLIPFORGE_EFFECT_INTENSITY=medium
-```
-
+The renderer uses a duration-aware eased zoom from the opening to the ending
+keyframe rather than restarting the zoom periodically. Original voice volume
+defaults to 20%; background music defaults to 8%, fades at the clip boundaries,
+and is ducked under the original audio. The upload page exposes the output
+format, voice/music levels, and licensed music selection/preview.
 `CLIPFORGE_EFFECT_INTENSITY` accepts `low`, `medium` (default), or `high`.
-Each rendered clip now reports its selected `filter`, `effects`, and
-`backgroundBlur` metadata while preserving the existing `selectedEffects`
-field for API compatibility.
+Clip metadata retains the existing `selectedEffects` and `backgroundBlur`
+fields for API compatibility; `backgroundBlur.enabled` is now `false`.
+
+Individual MP4s and ZIP archives are streamed directly from the backend. On
+browsers with the File System Access API, downloads stream to a chosen file and
+show byte progress without buffering the complete output in browser memory.
+Other browsers use the native streamed download flow; the browser's downloads
+UI provides transfer progress.
 
 YouTube/Facebook imports do not check for a `yt-dlp` update on every request.
 Update `yt-dlp` as part of deployment maintenance, or temporarily set
@@ -26,11 +30,10 @@ Update `yt-dlp` as part of deployment maintenance, or temporarily set
 When an import needs MP4 normalization, ClipForge tries a lossless stream-copy
 remux first and only re-encodes if the source codecs are not MP4-compatible.
 
-Automatic highlights are 30–60 seconds long. Each clip also gets a distinct
-color-gradient background palette (including black/orange, green, blue/cyan,
-purple/pink, and other combinations), blended with the blurred source layer.
-The selected palette is returned as `backgroundStyle` and `backgroundColors`
-in each clip's metadata.
+Automatic highlights are 30–60 seconds long. The selected black canvas is
+reported as `backgroundStyle: "pure-black"` and `backgroundColors:
+["#000000"]`; the old `backgroundBlur` response field remains for compatibility
+and reports `enabled: false`.
 
 The timeline interest graph also contributes directly to clip ranking. Local
 graph peaks are detected by prominence, added as a scoring signal, and exposed

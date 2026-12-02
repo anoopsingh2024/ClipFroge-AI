@@ -2,7 +2,6 @@
 import json
 import math
 import os
-import random
 import subprocess
 import sys
 import wave
@@ -37,24 +36,6 @@ WHISPER_MODEL_NAME = os.environ.get("CLIPFORGE_WHISPER_MODEL", "small")
 PROCESS_DEADLINE = None
 MUSIC_SELECTION_COUNTER = 0
 
-BACKGROUND_BLUR_RADIUS = max(
-    1, int(os.environ.get("CLIPFORGE_BACKGROUND_BLUR", "35"))
-)
-BACKGROUND_BLUR_PASSES = max(
-    1, int(os.environ.get("CLIPFORGE_BACKGROUND_BLUR_PASSES", "2"))
-)
-BACKGROUND_PALETTES = [
-    ("black-orange", (20, 10, 4), (0, 115, 255)),
-    ("emerald-green", (8, 42, 18), (70, 190, 95)),
-    ("navy-cyan", (48, 18, 8), (230, 160, 35)),
-    ("purple-pink", (65, 20, 55), (210, 105, 235)),
-    ("charcoal-lime", (24, 27, 16), (90, 210, 175)),
-    ("deep-blue-gold", (55, 24, 12), (40, 165, 245)),
-    ("teal-coral", (40, 65, 12), (105, 115, 245)),
-    ("burgundy-amber", (35, 12, 42), (35, 145, 255)),
-    ("slate-mint", (38, 35, 25), (145, 210, 115)),
-    ("indigo-sunset", (65, 24, 38), (80, 105, 245)),
-]
 EFFECT_INTENSITY = os.environ.get(
     "CLIPFORGE_EFFECT_INTENSITY", "medium"
 ).strip().lower()
@@ -143,7 +124,7 @@ EFFECT_PRESETS = {
     "subtle_camera_movement": None,
     "subtle_shake": (
         "crop=iw-8:ih-8:x='4+2*sin(2*PI*t*1.7)':"
-        "y='4+2*cos(2*PI*t*1.3)',scale=720:1280:flags=lanczos"
+        "y='4+2*cos(2*PI*t*1.3)',scale=iw+8:ih+8:flags=lanczos"
     ),
     "flash_transition": "eq=brightness=0.018",
     "fade_in_out": None,
@@ -515,20 +496,31 @@ def escape_ass(value):
     return value.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", " ")
 
 
-def create_ass_captions(transcript, clip_start, clip_end, ass_path):
+def create_ass_captions(
+    transcript, clip_start, clip_end, ass_path, width=720, height=1280
+):
+    font_size = max(24, round(47 * height / 1280))
+    margin = max(24, round(43 * width / 720))
+    vertical_margin = max(70, round(220 * height / 1280))
     header = r"""[Script Info]
 Title: ClipForge AI Captions
 ScriptType: v4.00+
 WrapStyle: 2
 ScaledBorderAndShadow: yes
-PlayResX: 720
-PlayResY: 1280
+PlayResX: {width}
+PlayResY: {height}
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,47,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,43,43,220,1
+Style: Default,Arial,{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,{margin},{margin},{vertical_margin},1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
+""".format(
+        width=width,
+        height=height,
+        font_size=font_size,
+        margin=margin,
+        vertical_margin=vertical_margin,
+    )
     lines = [header]
     count = 0
     for segment in transcript:
@@ -665,34 +657,20 @@ def build_effect_filters(effect_names, duration, mood):
     return filters
 
 
-def zoom_expression(mood, effect_names):
+OUTPUT_FORMATS = {
+    "9:16": (720, 1280),
+    "16:9": (1280, 720),
+    "1:1": (1080, 1080),
+}
+
+
+def zoom_expression(mood, effect_names, duration):
+    frames = max(1, round(duration * 24))
+    progress = f"min(on/{frames},1)"
+    amount = 0.045 if mood == "funny" or "dynamic_punch_in" in effect_names else 0.04
     if "smooth_zoom_out" in effect_names:
-        return (
-            "min(1.035,1.035-0.025*(0.5-0.5*cos(2*PI*on/240)))"
-        )
-    if mood == "funny" or "dynamic_punch_in" in effect_names:
-        return "min(1.055,1+0.035*(0.5-0.5*cos(2*PI*on/180)))"
-    return "min(1.045,1+0.025*(0.5-0.5*cos(2*PI*on/240)))"
-
-
-def create_clip_background(output_path, index):
-    """Create a repeatable, varied gradient palette for each rendered highlight."""
-    name, start_bgr, end_bgr = BACKGROUND_PALETTES[(index - 1) % len(BACKGROUND_PALETTES)]
-    height, width = 1280, 720
-    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
-    blend = np.clip((y / (height - 1)) * 0.7 + (x / (width - 1)) * 0.3, 0, 1)
-    start = np.asarray(start_bgr, dtype=np.float32)
-    end = np.asarray(end_bgr, dtype=np.float32)
-    gradient = start[None, None, :] * (1 - blend[:, :, None]) + end[None, None, :] * blend[:, :, None]
-
-    glow = np.exp(
-        -(((x - width * 0.72) / (width * 0.58)) ** 2
-          + ((y - height * 0.28) / (height * 0.38)) ** 2)
-    )[:, :, None]
-    gradient = np.clip(gradient + glow * np.asarray(end_bgr, dtype=np.float32)[None, None, :] * 0.18, 0, 255)
-    if not cv2.imwrite(str(output_path), gradient.astype(np.uint8)):
-        raise RuntimeError(f"Unable to create background gradient: {output_path}")
-    return name, f"#{start_bgr[2]:02x}{start_bgr[1]:02x}{start_bgr[0]:02x}", f"#{end_bgr[2]:02x}{end_bgr[1]:02x}{end_bgr[0]:02x}"
+        return f"1+{amount:.3f}*(0.5+0.5*cos(PI*{progress}))"
+    return f"1+{amount:.3f}*(0.5-0.5*cos(PI*{progress}))"
 
 
 def classify_mood(transcript, clip, timeline):
@@ -805,48 +783,76 @@ def choose_music_track(mood):
     return None, None
 
 
+def audio_level(value, name):
+    level = float(value)
+    if not math.isfinite(level) or not 0 <= level <= 1:
+        raise ValueError(f"{name} must be between 0 and 1.")
+    return level
+
+
+def choose_requested_music_track(filename, mood):
+    if not filename:
+        return choose_music_track(mood)
+    if not isinstance(filename, str) or Path(filename).name != filename:
+        raise ValueError("Invalid music track filename.")
+    allowed = {"CC0", "PUBLIC_DOMAIN", "ROYALTY_FREE_COMMERCIAL"}
+    try:
+        catalog = json.loads(MUSIC_CATALOG.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError("The licensed music catalog could not be read.") from exc
+    tracks = catalog if isinstance(catalog, list) else catalog.get("tracks", [])
+    for item in tracks:
+        if not isinstance(item, dict) or item.get("filename") != filename:
+            continue
+        license_type = str(item.get("license_type") or item.get("licenseType") or "").upper()
+        track_path = MUSIC_DIR / filename
+        if item.get("commercial_use") is not True or license_type not in allowed:
+            raise ValueError("The selected music track is not approved for commercial use.")
+        if not is_valid_audio_file(track_path):
+            raise ValueError("The selected music track is missing or invalid.")
+        return track_path, {
+            "filename": filename,
+            "title": item.get("title", track_path.stem),
+            "licenseType": item.get("license_type") or item.get("licenseType"),
+            "attribution": item.get("attribution", ""),
+            "mood": mood,
+            "source": "catalog",
+        }
+    raise ValueError("The selected music track is not in the approved catalog.")
+
+
 def render_clip(
     input_path, clip, index, transcript, profile, timeline, output_dir, has_audio,
-    editing_style
+    editing_style, output_format="9:16", voice_volume=0.2, music_volume=0.08,
+    music_track=None
 ):
     stem = Path(input_path).stem
     clip_name = f"{stem}-highlight-{index:02d}.mp4"
     output_path = output_dir / clip_name
     ass_path = output_dir / f"{stem}-highlight-{index:02d}.ass"
-    background_path = output_dir / f"{stem}-highlight-{index:02d}-background.png"
-    background_name, background_color_start, background_color_end = create_clip_background(
-        background_path, index
-    )
+    width, height = OUTPUT_FORMATS[output_format]
 
     mood = classify_mood(transcript, clip, timeline)
     filter_name, effects = choose_visual_treatment(
         profile, clip["interestScore"], mood, editing_style
     )
-    music_path, music_info = choose_music_track(mood)
-    caption_count = create_ass_captions(transcript, clip["start"], clip["end"], ass_path)
+    music_path, music_info = choose_requested_music_track(music_track, mood)
+    caption_count = create_ass_captions(
+        transcript, clip["start"], clip["end"], ass_path, width, height
+    )
     duration = float(clip["duration"])
-    blur = (
-        f"luma_radius={BACKGROUND_BLUR_RADIUS}:"
-        f"luma_power={BACKGROUND_BLUR_PASSES}:"
-        f"chroma_radius={BACKGROUND_BLUR_RADIUS}:"
-        f"chroma_power={BACKGROUND_BLUR_PASSES}"
-    )
-    zoom = zoom_expression(mood, effects)
+    zoom = zoom_expression(mood, effects, duration)
 
+    foreground_filters = [FILTER_PRESETS[filter_name]]
+    foreground_filters.extend(build_effect_filters(effects, duration, mood))
     video_chain = (
-        "[0:v]split=2[bgsrc][fgsrc];"
-        "[bgsrc]scale=720:1280:force_original_aspect_ratio=increase,"
-        f"crop=720:1280,boxblur={blur},"
-        "eq=brightness=-0.025:saturation=0.98[bg];"
-        "[1:v]scale=720:1280,format=rgba[palette];"
-        "[bg][palette]blend=all_mode=normal:all_opacity=0.72[coloredbg];"
-        "[fgsrc]scale=720:1280:force_original_aspect_ratio=decrease[fg];"
-        "[coloredbg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,"
+        f"[0:v]{','.join(foreground_filters)},"
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
         f"zoompan=z='{zoom}':"
-        "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=720x1280:fps=24[vbase]"
+        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps=24[vbase]"
     )
-    filters = [FILTER_PRESETS[filter_name]]
-    filters.extend(build_effect_filters(effects, duration, mood))
+    filters = []
     if caption_count:
         filters.append(f"ass=filename='{escape_filter_path(ass_path)}'")
     filters.append("format=yuv420p")
@@ -856,8 +862,7 @@ def render_clip(
         FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
         "-ss", str(clip["start"]), "-i", str(input_path)
     ]
-    command += ["-loop", "1", "-framerate", "24", "-i", str(background_path)]
-    music_input_index = 2
+    music_input_index = 1
     if music_path:
         command += ["-stream_loop", "-1", "-i", str(music_path)]
     command += ["-t", str(duration)]
@@ -865,27 +870,29 @@ def render_clip(
     if has_audio and music_path:
         audio_chain = (
             f"[0:a:0]atrim=duration={duration},asetpts=PTS-STARTPTS,"
-            "aresample=44100,volume=1.0[voice];"
+            f"aresample=44100,volume={voice_volume:.3f}[voice];"
             f"[{music_input_index}:a:0]atrim=duration={duration},asetpts=PTS-STARTPTS,"
-            "aresample=44100,volume=0.12,"
+            f"aresample=44100,volume={music_volume:.3f},"
             "afade=t=in:st=0:d=1.0,"
-            f"afade=t=out:st={max(0.0, duration - 2.0)}:d=2.0[music];"
-            "[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
-            "loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
+            f"afade=t=out:st={max(0.0, duration - 2.0)}:d=2.0[musicin];"
+            "[voice]asplit=2[voicekey][voicemix];"
+            "[musicin][voicekey]sidechaincompress=threshold=0.03:ratio=4:attack=20:release=250[ducked];"
+            "[voicemix][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            "alimiter=limit=0.95[aout]"
         )
         command += ["-filter_complex", video_chain + ";" + audio_chain,
                     "-map", "[vout]", "-map", "[aout]"]
     elif has_audio:
         command += [
             "-filter_complex", video_chain, "-map", "[vout]", "-map", "0:a:0",
-            "-af", "loudnorm=I=-16:TP=-1.5:LRA=11"
+            "-af", f"volume={voice_volume:.3f},alimiter=limit=0.95"
         ]
     elif music_path:
         audio_chain = (
             f"[{music_input_index}:a:0]atrim=duration={duration},asetpts=PTS-STARTPTS,"
-            "aresample=44100,volume=0.16,afade=t=in:st=0:d=1.0,"
+            f"aresample=44100,volume={music_volume:.3f},afade=t=in:st=0:d=1.0,"
             f"afade=t=out:st={max(0.0, duration - 2.0)}:d=2.0,"
-            "loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
+            "alimiter=limit=0.95[aout]"
         )
         command += ["-filter_complex", video_chain + ";" + audio_chain,
                     "-map", "[vout]", "-map", "[aout]"]
@@ -902,7 +909,6 @@ def render_clip(
         run_command(command)
     finally:
         ass_path.unlink(missing_ok=True)
-        background_path.unlink(missing_ok=True)
 
     if not output_path.exists() or output_path.stat().st_size == 0:
         raise RuntimeError(f"FFmpeg did not create output clip: {clip_name}")
@@ -913,27 +919,44 @@ def render_clip(
         "interestScore": clip["interestScore"], "features": clip.get("features", {}),
         "mood": mood, "music": music_info, "captionCount": caption_count,
         "autoEdited": True,
-        "framing": "9:16-blurred-background-with-fitted-foreground",
+        "framing": f"{output_format}-black-background-with-fitted-video",
         "filter": filter_name,
         "editingStyle": editing_style,
-        "backgroundStyle": background_name,
-        "backgroundColors": [background_color_start, background_color_end],
+        "outputFormat": output_format,
+        "backgroundStyle": "pure-black",
+        "backgroundColors": ["#000000"],
         "selectedEffects": effects,
         "effects": effects,
         "backgroundBlur": {
-            "enabled": True,
-            "intensity": BACKGROUND_BLUR_RADIUS,
-            "passes": BACKGROUND_BLUR_PASSES,
-            "scope": "background-layer-only"
+            "enabled": False,
+            "color": "#000000",
         },
-        "animation": "mood-aware-smooth-zoom-on-final-composition"
+        "animation": "smooth-keyframed-zoom-on-black-canvas",
+        "keyframeAnimation": "ease-in-out-zoom",
+        "keyframes": [
+            {"time": 0.0, "zoom": 1.0, "x": 0.5, "y": 0.5},
+            {"time": round(duration / 2, 3), "zoom": round(1 + (0.0225 if mood == "funny" else 0.02), 4), "x": 0.5, "y": 0.5},
+            {"time": round(duration, 3), "zoom": round(1 + (0.045 if mood == "funny" or "dynamic_punch_in" in effects else 0.04), 4), "x": 0.5, "y": 0.5},
+        ],
+        "audioLevels": {
+            "voice": voice_volume,
+            "music": music_volume if music_path else 0.0,
+            "ducking": bool(has_audio and music_path),
+        },
     }
 
 
-def process_video(input_path, analysis_mode="fast_visual", editing_style="clean"):
+def process_video(
+    input_path, analysis_mode="fast_visual", editing_style="clean",
+    output_format="9:16", voice_volume=0.2, music_volume=0.08, music_track=None
+):
     global PROCESS_DEADLINE
     started = time.monotonic()
     input_path = Path(input_path).resolve()
+    if output_format not in OUTPUT_FORMATS:
+        raise ValueError("Output format must be 9:16, 16:9 or 1:1.")
+    voice_volume = audio_level(voice_volume, "Voice volume")
+    music_volume = audio_level(music_volume, "Music volume")
 
     if not Path(FFMPEG).is_file():
         raise RuntimeError("FFmpeg not found: " + FFMPEG)
@@ -991,14 +1014,13 @@ def process_video(input_path, analysis_mode="fast_visual", editing_style="clean"
         row["selectedClip"] = any(c["start"] <= row["time"] < c["end"] for c in clips)
 
     log(f"Selected {len(clips)} highlight(s). Rendering...")
-    random.shuffle(BACKGROUND_PALETTES)
     rendered = []
     for index, clip in enumerate(clips, 1):
         check_deadline()
         log(f"Rendering {index}/{len(clips)}: {clip['start']:.1f}-{clip['end']:.1f}s score={clip['interestScore']}")
         rendered.append(render_clip(
             input_path, clip, index, transcript, profile, timeline, OUTPUT_DIR, has_audio,
-            editing_style
+            editing_style, output_format, voice_volume, music_volume, music_track
         ))
 
     check_deadline()
@@ -1006,6 +1028,7 @@ def process_video(input_path, analysis_mode="fast_visual", editing_style="clean"
     return {
         "success": True, "language": language, "duration": round(duration, 2),
         "analysisMode": analysis_mode, "editingStyle": editing_style,
+        "outputFormat": output_format,
         "hasAudio": has_audio, "sceneChangesDetected": len(scenes),
         "totalClips": len(rendered), "maxClips": MAX_CLIPS, "clips": rendered,
         "timeline": timeline, "videoProfile": profile,
@@ -1015,11 +1038,7 @@ def process_video(input_path, analysis_mode="fast_visual", editing_style="clean"
                 "timelineGraphPeaks", "selectedClip"
             ],
             "minimumInterestScore": MIN_INTEREST_SCORE,
-            "backgroundBlur": {
-                "enabled": True,
-                "intensity": BACKGROUND_BLUR_RADIUS,
-                "passes": BACKGROUND_BLUR_PASSES,
-            },
+            "background": {"color": "#000000", "blurred": False},
             "effectIntensity": EFFECT_INTENSITY,
             "note": "Heuristic audio/visual highlight ranking; not human-level semantic understanding."
         },
@@ -1041,9 +1060,16 @@ def main():
         "--editing-style", choices=["clean", "cinematic", "social"],
         default="clean"
     )
+    parser.add_argument("--output-format", choices=list(OUTPUT_FORMATS), default="9:16")
+    parser.add_argument("--voice-volume", type=float, default=0.2)
+    parser.add_argument("--music-volume", type=float, default=0.08)
+    parser.add_argument("--music-track")
     args = parser.parse_args()
     try:
-        result = process_video(args.input, args.analysis_mode, args.editing_style)
+        result = process_video(
+            args.input, args.analysis_mode, args.editing_style, args.output_format,
+            args.voice_volume, args.music_volume, args.music_track
+        )
         print(json.dumps(result, ensure_ascii=False))
     except Exception as error:
         log("AI PROCESSING FAILED: " + str(error))

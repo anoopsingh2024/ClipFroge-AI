@@ -7,6 +7,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { movieMakerErrorMessage, VideoService } from './video';
+import { environment } from '../../environments/environment';
 
 describe('VideoService', () => {
   let service: VideoService;
@@ -46,9 +47,30 @@ describe('VideoService', () => {
     );
     expect(request.request.body).toEqual({
       analysisMode: 'fast_visual',
-      editingStyle: 'social'
+      editingStyle: 'social',
+      outputFormat: '9:16',
+      voiceVolume: 0.2,
+      musicVolume: 0.08,
+      musicTrack: null
     });
     request.flush({ success: true, clips: [] });
+  });
+
+  it('resolves generated clip downloads against the configured API host', () => {
+    const url = service.getDownloadUrl('/api/videos/clip-download/job/clip.mp4');
+
+    expect(url).toBe(
+      `${environment.apiUrl.replace(/\/api$/, '')}/api/videos/clip-download/job/clip.mp4`
+    );
+    expect(url).not.toContain('localhost');
+  });
+
+  it('requests the licensed music catalog through the configured API base', () => {
+    service.getMusicCatalog().subscribe();
+
+    const request = http.expectOne(`${service.API_URL.replace(/\/videos$/, '')}/editor/catalog`);
+    expect(request.request.method).toBe('GET');
+    request.flush({ success: true, music: [] });
   });
 
   it('handles empty or invalid JSON responses without showing parser errors', () => {

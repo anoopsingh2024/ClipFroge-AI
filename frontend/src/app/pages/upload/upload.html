@@ -83,7 +83,37 @@
           <option value="social">Vibrant social</option>
         </select>
       </label>
-      <p>Fast visual/audio analysis skips slow speech transcription. Finished clips stay on the server for 20 minutes; they are not saved to your device unless you download them.</p>
+      <label>
+        <span>Output format</span>
+        <select [value]="outputFormat" [disabled]="uploading || processing" (change)="setOutputFormat($event)">
+          <option value="9:16">Portrait · 9:16</option>
+          <option value="16:9">Landscape · 16:9</option>
+          <option value="1:1">Square · 1:1</option>
+        </select>
+      </label>
+      <label>
+        <span>Background music</span>
+        <select [value]="selectedMusicTrack || ''" [disabled]="uploading || processing" (change)="setMusicTrack($event)">
+          <option value="">Automatic mood match</option>
+          <option *ngFor="let track of musicTracks" [value]="track.filename">
+            {{ track.title }} · {{ track.mood }}
+          </option>
+        </select>
+      </label>
+      <label class="volume-setting">
+        <span>Original voice · {{ voiceVolume }}%</span>
+        <input type="range" min="0" max="100" step="1" [value]="voiceVolume" [disabled]="uploading || processing" (input)="setVoiceVolume($event)" />
+      </label>
+      <label class="volume-setting">
+        <span>Music volume · {{ musicVolume }}%</span>
+        <input type="range" min="0" max="100" step="1" [value]="musicVolume" [disabled]="uploading || processing" (input)="setMusicVolume($event)" />
+      </label>
+      <div class="settings-note">
+        <p>Speech is mixed at 20% by default; music fades in/out and ducks under the voice. Automatic music selection uses the clip's detected mood.</p>
+        <p *ngIf="musicCatalogError" class="catalog-error">{{ musicCatalogError }}</p>
+        <audio *ngIf="selectedTrackPreviewUrl" [src]="selectedTrackPreviewUrl" controls preload="none" aria-label="Preview selected music track"></audio>
+        <p>Fast visual/audio analysis skips slow speech transcription. Clips stay on the server for 20 minutes and are streamed when downloaded.</p>
+      </div>
     </section>
 
     <!-- Processing Status -->
@@ -93,7 +123,7 @@
       <div>
         <h3>AI is finding your best moments...</h3>
         <p>Analyzing audio, visual motion and scene changes in fast mode.</p>
-        <p>Automatically creating vertical 9:16 clips.</p>
+        <p>Rendering {{ outputFormat }} clips on a pure black canvas.</p>
         <p>Please keep this page open.</p>
       </div>
     </div>
@@ -137,6 +167,16 @@
           <div class="badge">✨ AI PROCESSING COMPLETE</div>
           <h2>Your Highlights Are Ready!</h2>
           <p>AI discovered these moments from your video.</p>
+        </div>
+
+        <button class="download-all-btn" type="button" [disabled]="downloading" (click)="downloadAllClips()">
+          {{ downloading ? 'Preparing download...' : 'Download all clips · ZIP' }}
+        </button>
+        <div class="download-status" *ngIf="downloadStatus" role="status" aria-live="polite">
+          <div class="download-progress-track" *ngIf="downloadProgress !== null">
+            <div class="download-progress-fill" [style.width.%]="downloadProgress"></div>
+          </div>
+          <span>{{ downloadStatus }}</span>
         </div>
 
         <div class="total-clips">
@@ -220,7 +260,7 @@
 
               <div class="clip-meta">
                 <span>💬 {{ clip.captionCount || 0 }} Captions</span>
-                <span>📱 9:16 Vertical</span>
+                <span>📱 {{ clip.outputFormat || outputFormat }}</span>
               </div>
               <div class="clip-meta" *ngIf="clip.filter || clip.editingStyle">
                 <span>✨ {{ clip.editingStyle || editingStyle }}</span>
@@ -273,8 +313,8 @@
 
         <div>
           📱
-          <strong>9:16 Format</strong>
-          <span>1080 × 1920 vertical video.</span>
+          <strong>{{ outputFormat }} Format</strong>
+          <span>Original framing is preserved on a pure black canvas.</span>
         </div>
 
         <div>

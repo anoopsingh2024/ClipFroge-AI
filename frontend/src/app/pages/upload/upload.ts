@@ -3,7 +3,7 @@ import { Component, ChangeDetectorRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { HttpEventType } from '@angular/common/http';
 
-import { VideoService } from '../../services/video';
+import { MusicTrack, VideoService } from '../../services/video';
 
 interface ProcessedClip {
   filename: string;
@@ -20,6 +20,7 @@ interface ProcessedClip {
   captionCount: number;
   editingStyle?: string;
   filter?: string;
+  outputFormat?: string;
 
   mood?: string;
 
@@ -53,12 +54,20 @@ export class Upload {
 
   selectedFile: File | null = null;
   editingStyle: 'clean' | 'cinematic' | 'social' = 'clean';
+  outputFormat: '9:16' | '16:9' | '1:1' = '9:16';
+  voiceVolume = 20;
+  musicVolume = 8;
+  musicTracks: MusicTrack[] = [];
+  selectedMusicTrack: string | null = null;
+  musicCatalogError = '';
 
   isDragging = false;
 
   uploading = false;
   processing = false;
   downloading = false;
+  downloadStatus = '';
+  downloadProgress: number | null = null;
 
   uploadProgress = 0;
 
@@ -83,7 +92,18 @@ export class Upload {
   constructor(
     private videoService: VideoService,
     private cdr: ChangeDetectorRef
-  ) {}
+  ) {
+    this.videoService.getMusicCatalog().subscribe({
+      next: response => {
+        this.musicTracks = Array.isArray(response.music) ? response.music : [];
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.musicCatalogError = 'Music preview is unavailable right now. Automatic music selection remains enabled.';
+        this.cdr.detectChanges();
+      }
+    });
+  }
 
   onDragOver(event: DragEvent): void {
     event.preventDefault();
@@ -267,7 +287,11 @@ export class Upload {
 
     this.videoService.processVideo(filename, {
       analysisMode: 'fast_visual',
-      editingStyle: this.editingStyle
+      editingStyle: this.editingStyle,
+      outputFormat: this.outputFormat,
+      voiceVolume: this.voiceVolume / 100,
+      musicVolume: this.musicVolume / 100,
+      musicTrack: this.selectedMusicTrack
     }).subscribe({
 
       next: (response: any) => {
@@ -357,54 +381,8 @@ export class Upload {
   }
 
   async downloadClip(clip: ProcessedClip): Promise<void> {
-    if (!clip?.downloadUrl || this.downloading) return;
-
-    this.downloading = true;
-
-    this.errorMessage = '';
-
-    this.cdr.detectChanges();
-
-    try {
-      const response = await fetch(clip.downloadUrl);
-
-      if (!response.ok) {
-        throw new Error(
-          `Download failed (${response.status}).`
-        );
-      }
-
-      const blob = await response.blob();
-
-      const objectUrl = URL.createObjectURL(blob);
-
-      const link = document.createElement('a');
-
-      link.href = objectUrl;
-
-      link.download =
-        clip.filename || 'clipforge-highlight.mp4';
-
-      document.body.appendChild(link);
-
-      link.click();
-
-      link.remove();
-
-      window.setTimeout(() => {
-        URL.revokeObjectURL(objectUrl);
-      }, 1500);
-
-    } catch (error) {
-      console.error('CLIP DOWNLOAD ERROR:', error);
-
-      this.errorMessage =
-        'Unable to download this clip. Please try again.';
-
-    } finally {
-      this.downloading = false;
-      this.cdr.detectChanges();
-    }
+    if (!clip?.downloadUrl) return;
+    await this.downloadFile(clip.downloadUrl, clip.filename || 'clipforge-highlight.mp4');
   }
 
   async downloadShort(): Promise<void> {
@@ -419,97 +397,64 @@ export class Upload {
       return;
     }
 
+    await this.downloadFile(
+      this.processedVideoUrl,
+      this.processedVideoFilename || 'clipforge-short.mp4'
+    );
+  }
+
+  async downloadAllClips(): Promise<void> {
+    if (!this.jobId || this.downloading) return;
+    await this.downloadFile(
+      this.videoService.getAllDownloadUrl(this.jobId),
+      'ClipForge-AI-Clips.zip'
+    );
+  }
+
+  private async downloadFile(url: string, filename: string): Promise<void> {
+    if (this.downloading) return;
     this.downloading = true;
     this.errorMessage = '';
+    this.downloadStatus = 'Preparing streamed download...';
+    this.downloadProgress = 0;
 
     this.cdr.detectChanges();
 
     try {
-      const response = await fetch(this.processedVideoUrl);
-
-      if (!response.ok) {
-        throw new Error('Video download failed.');
+      const result = await this.videoService.saveStreamToFile(
+        url,
+        filename,
+        (progress, bytes) => {
+          this.downloadProgress = progress;
+          this.downloadStatus = progress === null
+            ? `Downloaded ${this.formatFileSize(bytes)}...`
+            : `Downloading... ${progress.toFixed(0)}%`;
+          this.cdr.detectChanges();
+        }
+      );
+      if (result === 'saved') {
+        this.downloadProgress = 100;
+        this.downloadStatus = `${filename} saved successfully.`;
+      } else {
+        this.downloadProgress = null;
+        this.downloadStatus = 'Your browser is streaming the download. Check its downloads list for progress.';
       }
-
-      const blob = await response.blob();
-
-      const objectUrl = URL.createObjectURL(blob);
-
-      const link = document.createElement('a');
-
-      link.href = objectUrl;
-
-      link.download =
-        this.processedVideoFilename || 'clipforge-short.mp4';
-
-      document.body.appendChild(link);
-
-      link.click();
-
-      link.remove();
-
-      window.setTimeout(() => {
-        URL.revokeObjectURL(objectUrl);
-      }, 1500);
-
     } catch (error) {
-      console.error('DOWNLOAD ERROR:', error);
-
-      this.errorMessage =
-        'Unable to download video. Please try again.';
-
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        this.downloadStatus = 'Download cancelled.';
+        this.downloadProgress = null;
+      } else {
+        console.error('DOWNLOAD ERROR:', error);
+        this.errorMessage = error instanceof Error
+          ? error.message
+          : 'Unable to download this file. Please try again.';
+        this.downloadStatus = '';
+        this.downloadProgress = null;
+      }
     } finally {
       this.downloading = false;
       this.cdr.detectChanges();
     }
-  }
-
-  downloadAllClips(): void {
-    if (!this.jobId || this.downloading) return;
-
-    this.downloading = true;
-    this.errorMessage = '';
-
-    this.cdr.detectChanges();
-
-    this.videoService.downloadAllClips(this.jobId).subscribe({
-
-      next: (blob: Blob) => {
-        const objectUrl = URL.createObjectURL(blob);
-
-        const link = document.createElement('a');
-
-        link.href = objectUrl;
-
-        link.download = 'ClipForge-AI-Clips.zip';
-
-        document.body.appendChild(link);
-
-        link.click();
-
-        link.remove();
-
-        window.setTimeout(() => {
-          URL.revokeObjectURL(objectUrl);
-        }, 1500);
-
-        // Do not clear clips here.
-        // They remain available until the 20-minute expiry.
-      },
-
-      error: (error: any) => {
-        console.error('ZIP DOWNLOAD ERROR:', error);
-
-        this.errorMessage =
-          'Unable to download ZIP. Please try again.';
-      },
-
-      complete: () => {
-        this.downloading = false;
-        this.cdr.detectChanges();
-      }
-
-    });
   }
 
   formatFileSize(bytes: number): string {
@@ -537,6 +482,35 @@ export class Upload {
       style === 'cinematic' || style === 'social' ? style : 'clean';
   }
 
+  setOutputFormat(event: Event): void {
+    const format = (event.currentTarget as HTMLSelectElement).value;
+    this.outputFormat = format === '16:9' || format === '1:1' ? format : '9:16';
+  }
+
+  setVoiceVolume(event: Event): void {
+    this.voiceVolume = this.readVolume(event);
+  }
+
+  setMusicVolume(event: Event): void {
+    this.musicVolume = this.readVolume(event);
+  }
+
+  setMusicTrack(event: Event): void {
+    const filename = (event.currentTarget as HTMLSelectElement).value;
+    this.selectedMusicTrack = filename || null;
+  }
+
+  get selectedTrackPreviewUrl(): string {
+    return this.selectedMusicTrack
+      ? this.videoService.getMusicPreviewUrl(this.selectedMusicTrack)
+      : '';
+  }
+
+  private readVolume(event: Event): number {
+    const value = Number((event.currentTarget as HTMLInputElement).value);
+    return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
+  }
+
   private clearResults(): void {
     this.clips = [];
     this.timeline = [];
@@ -546,6 +520,8 @@ export class Upload {
 
     this.processedVideoUrl = '';
     this.processedVideoFilename = '';
+    this.downloadStatus = '';
+    this.downloadProgress = null;
   }
 
   goBack(): void {

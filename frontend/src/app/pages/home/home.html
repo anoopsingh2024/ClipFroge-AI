@@ -183,6 +183,9 @@
             <span *ngIf="!isDownloading">⬇ Download All Clips</span>
             <span *ngIf="isDownloading">⏳ Preparing Download...</span>
           </button>
+          <p class="download-status" *ngIf="downloadStatus" role="status" aria-live="polite">
+            {{ downloadStatus }}
+          </p>
 
           <p class="temporary-notice">
             Your generated clips are temporary.

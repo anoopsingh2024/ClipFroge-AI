@@ -35,12 +35,14 @@ class FastVisualProcessingTests(unittest.TestCase):
             result = process_video.process_video(__file__, "fast_visual", "social")
 
         transcribe.assert_not_called()
-        self.assertEqual(render.call_args.args[-1], "social")
+        self.assertEqual(render.call_args.args[-5], "social")
+        self.assertEqual(render.call_args.args[-4], "9:16")
+        self.assertEqual(render.call_args.args[-3], 0.2)
         self.assertEqual(result["analysisMode"], "fast_visual")
         self.assertEqual(result["editingStyle"], "social")
         self.assertEqual(result["language"], "fast_visual")
 
-    def test_clean_template_selects_clean_color_grade(self):
+    def test_clean_style_selects_clean_color_grade(self):
         profile = {"brightness": 128, "saturation": 100, "contrast": 50}
 
         filter_name, _ = process_video.choose_visual_treatment(
@@ -48,6 +50,24 @@ class FastVisualProcessingTests(unittest.TestCase):
         )
 
         self.assertEqual(filter_name, "clean_creator")
+
+    def test_output_formats_preserve_the_requested_aspect_ratio(self):
+        self.assertEqual(process_video.OUTPUT_FORMATS, {
+            "9:16": (720, 1280),
+            "16:9": (1280, 720),
+            "1:1": (1080, 1080),
+        })
+
+    def test_zoom_keyframes_span_the_full_clip_without_repeating(self):
+        expression = process_video.zoom_expression("cinematic", [], 30)
+
+        self.assertIn("min(on/720,1)", expression)
+        self.assertNotIn("2*PI*on", expression)
+
+    def test_audio_levels_are_bounded(self):
+        self.assertEqual(process_video.audio_level(0.2, "Voice volume"), 0.2)
+        with self.assertRaises(ValueError):
+            process_video.audio_level(1.1, "Voice volume")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ import fs from 'fs';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { getYouTubeCookieArgs } from '../utils/yt-dlp-cookies';
-const archiver: any = require('archiver');
+const { ZipArchive } = require('archiver');
 const router = Router();
 const BASE_DIR = path.resolve(__dirname, '../..');
 const uploadDirectory = path.join(BASE_DIR, 'uploads');
@@ -34,9 +34,7 @@ let resolvedPythonPath: string | undefined;
 const PUBLIC_BACKEND_URL = (
   process.env.PUBLIC_BACKEND_URL ||
   process.env.RENDER_EXTERNAL_URL ||
-  (process.env.NODE_ENV === 'production'
-    ? ''
-    : `http://localhost:${process.env.PORT || 5000}`)
+  ''
 ).replace(/\/+$/, '');
 const PYTHON_SCRIPT = path.join(
   aiEngineDirectory,
@@ -49,6 +47,15 @@ const JOB_EXPIRY_MS = 20 * 60 * 1000;
 const OUTPUT_JOB_DIRECTORY = path.join(outputDirectory, '.clipforge-jobs');
 type AnalysisMode = 'fast_visual' | 'transcript_aware';
 type EditingStyle = 'clean' | 'cinematic' | 'social';
+type OutputFormat = '9:16' | '16:9' | '1:1';
+interface EditingOptions {
+  analysisMode: AnalysisMode;
+  editingStyle: EditingStyle;
+  outputFormat: OutputFormat;
+  voiceVolume: number;
+  musicVolume: number;
+  musicTrack: string | null;
+}
 fs.mkdirSync(uploadDirectory, { recursive: true });
 fs.mkdirSync(outputDirectory, { recursive: true });
 fs.mkdirSync(OUTPUT_JOB_DIRECTORY, { recursive: true });
@@ -93,20 +100,38 @@ const activeProcessingPrefixes = new Set<string>();
 // Prevent duplicate URL submissions from starting parallel downloads/AI jobs.
 const activeUrlJobs = new Set<string>();
 
-function getEditingOptions(body: unknown): {
-  analysisMode: AnalysisMode;
-  editingStyle: EditingStyle;
-} | null {
+function getEditingOptions(body: unknown): EditingOptions | null {
   const options = typeof body === 'object' && body !== null
     ? body as Record<string, unknown>
     : {};
   const analysisMode = options.analysisMode ?? 'fast_visual';
   const editingStyle = options.editingStyle ?? 'clean';
+  const outputFormat = options.outputFormat ?? '9:16';
+  const voiceVolume = options.voiceVolume ?? 0.2;
+  const musicVolume = options.musicVolume ?? 0.08;
+  const musicTrack = options.musicTrack ?? null;
   if (
     (analysisMode !== 'fast_visual' && analysisMode !== 'transcript_aware') ||
-    (editingStyle !== 'clean' && editingStyle !== 'cinematic' && editingStyle !== 'social')
+    (editingStyle !== 'clean' && editingStyle !== 'cinematic' && editingStyle !== 'social') ||
+    (outputFormat !== '9:16' && outputFormat !== '16:9' && outputFormat !== '1:1') ||
+    typeof voiceVolume !== 'number' || !Number.isFinite(voiceVolume) ||
+    voiceVolume < 0 || voiceVolume > 1 ||
+    typeof musicVolume !== 'number' || !Number.isFinite(musicVolume) ||
+    musicVolume < 0 || musicVolume > 1 ||
+    (musicTrack !== null && (
+      typeof musicTrack !== 'string' ||
+      !isSafeLocalFilename(musicTrack) ||
+      path.extname(musicTrack).toLowerCase() !== '.mp3'
+    ))
   ) return null;
-  return { analysisMode, editingStyle };
+  return {
+    analysisMode,
+    editingStyle,
+    outputFormat,
+    voiceVolume,
+    musicVolume,
+    musicTrack,
+  };
 }
 function isSafeLocalFilename(filename: string): boolean {
   return (
@@ -655,8 +680,7 @@ async function downloadPublicVideo(
 
 async function runPython(
   inputPath: string,
-  analysisMode: AnalysisMode,
-  editingStyle: EditingStyle
+  options: EditingOptions
 ): Promise<any> {
   const defaultPythonPath = process.platform === 'win32'
     ? localWindowsPythonPath
@@ -671,8 +695,12 @@ async function runPython(
       [
         PYTHON_SCRIPT,
         '--input', inputPath,
-        '--analysis-mode', analysisMode,
-        '--editing-style', editingStyle
+        '--analysis-mode', options.analysisMode,
+        '--editing-style', options.editingStyle,
+        '--output-format', options.outputFormat,
+        '--voice-volume', String(options.voiceVolume),
+        '--music-volume', String(options.musicVolume),
+        ...(options.musicTrack ? ['--music-track', options.musicTrack] : [])
       ],
       {
         cwd: BASE_DIR,
@@ -760,8 +788,7 @@ async function processInputVideo(
   res: Response,
   source: 'upload' | 'url',
   platform: string | undefined,
-  analysisMode: AnalysisMode,
-  editingStyle: EditingStyle
+  options: EditingOptions
 ): Promise<void> {
   const dependencyError = checkProcessingDependencies();
   if (dependencyError) {
@@ -781,7 +808,7 @@ async function processInputVideo(
       '[CLIPFORGE] Processing started:',
       path.basename(inputPath)
     );
-    const aiResult = await runPython(inputPath, analysisMode, editingStyle);
+    const aiResult = await runPython(inputPath, options);
     if (!Array.isArray(aiResult.clips) || !aiResult.clips.length) {
       throw new Error('AI did not generate any highlight clips.');
     }
@@ -829,13 +856,15 @@ async function processInputVideo(
         filter: clip.filter ?? null,
         backgroundStyle: clip.backgroundStyle ?? null,
         backgroundColors: clip.backgroundColors ?? [],
+        outputFormat: clip.outputFormat ?? aiResult.outputFormat ?? options.outputFormat,
         selectedEffects: clip.selectedEffects ?? [],
-        editingStyle: clip.editingStyle ?? aiResult.editingStyle ?? editingStyle,
+        editingStyle: clip.editingStyle ?? aiResult.editingStyle ?? options.editingStyle,
         effects: clip.effects ?? clip.selectedEffects ?? [],
         backgroundBlur: clip.backgroundBlur ?? null,
         framing: clip.framing ?? null,
         keyframeAnimation: clip.keyframeAnimation ?? null,
         keyframes: clip.keyframes ?? [],
+        audioLevels: clip.audioLevels ?? null,
         features: clip.features ?? null
       };
     });
@@ -862,8 +891,9 @@ async function processInputVideo(
       highlights: clips,
       expiresInMinutes: 20,
       expiresAt: downloadJobs.get(jobId)?.expiresAt,
-      analysisMode: aiResult.analysisMode ?? analysisMode,
-      editingStyle: aiResult.editingStyle ?? editingStyle,
+      analysisMode: aiResult.analysisMode ?? options.analysisMode,
+      editingStyle: aiResult.editingStyle ?? options.editingStyle,
+      outputFormat: aiResult.outputFormat ?? options.outputFormat,
       timeline: aiResult.timeline || [],
       analysis: aiResult.analysis || {}
     });
@@ -945,7 +975,7 @@ router.post(
     }
     await processInputVideo(
       inputPath, res, 'upload', undefined,
-      options.analysisMode, options.editingStyle
+      options
     );
   }
 );
@@ -1032,8 +1062,7 @@ router.post(
         res,
         'url',
         validation.platform,
-        options.analysisMode,
-        options.editingStyle
+        options
       );
     } catch (error) {
       await removeFile(downloadedInputPath);
@@ -1132,10 +1161,11 @@ router.get(
         message: 'Download expired. Please process your video again.'
       });
     }
-    const existingFiles = job.filenames.filter(filename =>
+    const existingFiles = [...new Set(job.filenames)].filter(filename =>
       isSafeLocalFilename(filename) &&
       fs.existsSync(path.join(outputDirectory, filename))
     );
+    const skippedCount = job.filenames.length - existingFiles.length;
     if (!existingFiles.length) {
       await cleanupJob(jobId);
       return res.status(404).json({
@@ -1144,11 +1174,13 @@ router.get(
       });
     }
     res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('X-ClipForge-Included-Count', String(existingFiles.length));
+    res.setHeader('X-ClipForge-Skipped-Count', String(skippedCount));
     res.setHeader(
       'Content-Disposition',
       'attachment; filename="ClipForge-AI-Clips.zip"'
     );
-    const archive = archiver('zip', {
+    const archive = new ZipArchive({
       zlib: { level: 1 }
     });
     archive.on('error', (error: Error) => {

@@ -4,6 +4,7 @@ import { HttpClient } from '@angular/common/http';
 import { CommonModule } from '@angular/common';
 import { finalize } from 'rxjs';
 import { environment } from '../../../environments/environment';
+import { VideoService } from '../../services/video';
 
 interface GeneratedClip {
   filename: string;
@@ -58,11 +59,13 @@ export class Home {
 
   isProcessing = false;
   isDownloading = false;
+  downloadStatus = '';
   result: ProcessingResult | null = null;
   processingError = '';
 
   constructor(
     private http: HttpClient,
+    private videoService: VideoService,
     private changeDetector: ChangeDetectorRef
   ) {}
 
@@ -188,54 +191,42 @@ export class Home {
     return `${environment.apiUrl.replace(/\/api$/, '')}/${url.replace(/^\/+/, '')}`;
   }
 
-  downloadAllClips(): void {
+  async downloadAllClips(): Promise<void> {
     if (!this.result?.jobId || this.isDownloading) return;
 
     this.isDownloading = true;
+    this.downloadStatus = 'Preparing streamed ZIP download...';
 
-    const downloadUrl =
-      this.result.downloadUrlAbsolute ||
-      `${this.API_URL}/download/${encodeURIComponent(this.result.jobId)}`;
+    const downloadUrl = this.videoService.getAllDownloadUrl(this.result.jobId);
+    this.changeDetector.detectChanges();
 
-    this.http.get(downloadUrl, {
-      responseType: 'blob'
-    }).subscribe({
-      next: (blob: Blob) => {
-        this.isDownloading = false;
-
-        if (!blob || blob.size === 0) {
-          alert('Downloaded ZIP is empty. Please process your video again.');
-          return;
+    try {
+      const result = await this.videoService.saveStreamToFile(
+        downloadUrl,
+        'ClipForge-AI-Clips.zip',
+        (progress, bytes) => {
+          this.downloadStatus = progress === null
+            ? `Downloaded ${(bytes / 1024 / 1024).toFixed(1)} MB...`
+            : `Downloading ZIP... ${progress.toFixed(0)}%`;
+          this.changeDetector.detectChanges();
         }
-
-        const objectUrl = window.URL.createObjectURL(blob);
-        const link = document.createElement('a');
-
-        link.href = objectUrl;
-        link.download = 'ClipForge-AI-Clips.zip';
-
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-
-        setTimeout(() => {
-          window.URL.revokeObjectURL(objectUrl);
-        }, 60000);
-
-        alert('Your clips ZIP download has started!');
-        this.result = null;
-      },
-
-      error: (error) => {
-        this.isDownloading = false;
-
+      );
+      this.downloadStatus = result === 'saved'
+        ? 'ZIP saved successfully.'
+        : 'Your browser is streaming the ZIP. Check its downloads list for progress.';
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        this.downloadStatus = 'Download cancelled.';
+      } else {
         console.error('Download error:', error);
-
-        alert(
-          error?.error?.message ||
-          'Download failed or expired. Please generate your clips again.'
-        );
+        this.downloadStatus = '';
+        alert(error instanceof Error
+          ? error.message
+          : 'Download failed or expired. Please generate your clips again.');
       }
-    });
+    } finally {
+      this.isDownloading = false;
+      this.changeDetector.detectChanges();
+    }
   }
 }
