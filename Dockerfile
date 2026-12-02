@@ -5,6 +5,7 @@ RUN apt-get update \
         ffmpeg \
         fonts-dejavu-core \
         fonts-noto-core \
+        fonts-noto-color-emoji \
         python3 \
         python-is-python3 \
         python3-venv \

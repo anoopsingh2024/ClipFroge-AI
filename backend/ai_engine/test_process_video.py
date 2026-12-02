@@ -71,37 +71,79 @@ class FastVisualProcessingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             process_video.audio_level(1.1, "Voice volume")
 
-    def test_headline_uses_transcribed_content_when_available(self):
+    def test_headline_uses_transcribed_content_in_hinglish(self):
         headline, source = process_video.create_viral_headline(
             [{"start": 10, "end": 18, "text": "The secret to building better habits is starting small."}],
             {"start": 0, "end": 30},
             [],
+            "habits-video.mp4",
         )
 
-        self.assertEqual(headline, "The secret to building better habits is starting small")
-        self.assertEqual(source, "transcript")
+        self.assertIn("secret", headline)
+        self.assertRegex(headline, r"[😳😱🤯👀]")
+        self.assertRegex(headline, r"[\u0900-\u097f]")
+        self.assertEqual(source, "transcript:suspense")
 
     def test_headline_fallback_uses_existing_clip_analysis(self):
         headline, source = process_video.create_viral_headline(
             [],
             {"start": 0, "end": 30},
             [{"time": 1, "visualMotion": 0.8, "audioEnergy": 0.2}],
+            "motion-video.mp4",
         )
 
-        self.assertEqual(headline, "The Action Starts Right Here")
+        self.assertRegex(headline, r"[\u0900-\u097f]")
         self.assertEqual(source, "visual-motion")
+
+    def test_headlines_match_comedy_emotional_gaming_and_suspense_transcripts(self):
+        examples = (
+            ("He slipped on the floor and everyone laughed.", "funny", "slipped"),
+            ("I miss my mother every day and her love made me strong.", "emotional", "mother"),
+            ("In the final game he got the clutch kill and won the match.", "gaming", "clutch"),
+            ("Nobody expected what happened next when she opened the box.", "suspense", "box"),
+        )
+        for index, (text, style, topic) in enumerate(examples):
+            with self.subTest(style=style):
+                headline, source = process_video.create_viral_headline(
+                    [{"start": 0, "end": 20, "text": text}],
+                    {"start": 0, "end": 30},
+                    [],
+                    f"sample-{index}.mp4",
+                )
+                self.assertIn(topic, headline.lower())
+                self.assertRegex(headline, r"[\u0900-\u097f]")
+                self.assertEqual(source, f"transcript:{style}")
+
+    def test_headline_variation_uses_unique_video_context(self):
+        clip = {"start": 0, "end": 30}
+        first = process_video.create_viral_headline(
+            [], clip, [], "video-one.mp4"
+        )[0]
+        second = process_video.create_viral_headline(
+            [], clip, [], "video-two.mp4"
+        )[0]
+
+        self.assertNotEqual(first, second)
+
+    def test_unsupported_emoji_are_skipped_without_losing_hinglish_text(self):
+        with patch.object(process_video, "emoji_font_available", return_value=False):
+            headline = process_video.remove_unsupported_emoji("ये clutch देखो! 🔥🎮")
+
+        self.assertEqual(headline, "ये clutch देखो!")
 
     def test_headline_and_subscribe_are_added_to_existing_black_band(self):
         with tempfile.TemporaryDirectory() as directory:
             ass_path = Path(directory) / "headline.ass"
             process_video.create_ass_captions(
                 [], 0, 30, ass_path, 720, 1280,
-                "The Action Starts Right Here", 400,
+                "भाई, Action Starts Right Here! 🔥", 400,
             )
             text = ass_path.read_text(encoding="utf-8-sig")
 
         self.assertIn("ViralHeadline", text)
-        self.assertIn("The Action Starts Right\\NHere", text)
+        self.assertIn("Noto Sans Devanagari", text)
+        self.assertIn("भाई", text)
+        self.assertIn("Action Starts Right\\NHere", text)
         self.assertIn("SUBSCRIBE", text)
 
     def test_headline_is_not_drawn_over_video_when_black_band_is_too_small(self):

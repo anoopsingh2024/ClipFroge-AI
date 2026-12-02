@@ -1,13 +1,16 @@
 ﻿import argparse
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import wave
 import struct
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -153,6 +156,106 @@ MOOD_WORDS = {
                   "à¤–à¥‚à¤¬à¤¸à¥‚à¤°à¤¤", "à¤­à¤¾à¤µà¥à¤•", "à¤•à¤¹à¤¾à¤¨à¥€"},
     "calm": {"peace", "relax", "calm", "nature", "à¤¶à¤¾à¤‚à¤¤à¤¿", "à¤†à¤°à¤¾à¤®", "à¤ªà¥à¤°à¤•à¥ƒà¤¤à¤¿"},
 }
+HEADLINE_STYLE_CUES = {
+    "gaming": (
+        "gaming", "gamer", "game", "clutch", "match", "squad", "pubg", "bgmi",
+        "free fire", "kill", "win", "rank", "गेम", "मैच", "खेल", "जीत", "क्लच",
+    ),
+    "funny": (
+        "funny", "joke", "laugh", "laughing", "laughed", "comedy", "haha", "lol",
+        "मज़ाक", "मजाक", "हंसी", "हँसी", "हंस", "हँस", "फनी",
+    ),
+    "emotional": (
+        "emotional", "emotion", "heart", "love", "miss", "cry", "cried", "tears",
+        "family", "mother", "father", "दिल", "प्यार", "याद", "रोया", "आंसू",
+        "आँसू", "भावुक",
+    ),
+    "suspense": (
+        "secret", "wait", "what happens", "what happened", "next", "ending",
+        "twist", "mystery", "आखिर", "रुको", "राज़", "राज", "आगे", "अंत",
+    ),
+    "shocking": (
+        "unexpected", "suddenly", "shocked", "shock", "surprise", "surprised",
+        "unbelievable", "nobody expected", "अचानक", "हैरान", "उम्मीद", "यकीन",
+        "क्या हुआ",
+    ),
+}
+HEADLINE_TEMPLATES = {
+    "gaming": (
+        "भाई, {topic} वाला Game moment देखो! 🔥",
+        "ये {topic} वाला clutch तो next level है! 🎮",
+        "आखिर {topic} में Game कैसे पलटा? 😳",
+        "{topic} का ये move miss मत करना! 🎮🔥",
+        "भाई, {topic} पर ऐसा Game पलटेगा? 🤯",
+        "ये {topic} वाला round याद रहेगा! 🔥",
+    ),
+    "funny": (
+        "भाई, {topic} वाला scene अलग ही था! 😂",
+        "{topic} वाला scene देखकर हंसी नहीं रुकेगी! 🤣",
+        "अरे भाई, {topic} में ये क्या कर दिया! 😭😂",
+        "{topic} का ये moment पूरा comedy है! 😂",
+        "भाई, {topic} वाला scene देखकर हंसी आ गई! 😂",
+        "ये {topic} वाला moment तो comedy है! 🤣",
+    ),
+    "emotional": (
+        "{topic} की ये बात दिल छू गई ❤️",
+        "भाई, {topic} वाला पल emotional है 🥺",
+        "{topic} का ये ज़िक्र दिल के करीब है ❤️",
+        "ये {topic} वाली बात सच में खास है 🥺",
+        "भाई, {topic} की बात सुनकर दिल भर आया ❤️",
+        "{topic} का ये पल यादगार है 🥺",
+    ),
+    "suspense": (
+        "आखिर {topic} में ऐसा क्या है? 😳",
+        "रुको ज़रा, {topic} वाला part देखो! 👀",
+        "भाई, {topic} का ये राज़ क्या है? 🤯",
+        "{topic} के बाद क्या हुआ, अंदाज़ा है? 😱",
+        "ये {topic} वाला twist किसी ने सोचा था? 😳",
+        "आखिर {topic} का सच क्या निकला? 👀",
+    ),
+    "shocking": (
+        "अरे, {topic} वाला ये पल क्या था! 😱",
+        "भाई, {topic} देखकर सब हैरान रह गए! 🤯",
+        "किसी को {topic} की उम्मीद नहीं थी! 😳",
+        "{topic} वाला ये पल unexpected था! 😱",
+        "ये {topic} देख सब बोल उठे—क्या! 🤯",
+        "अचानक {topic} में ऐसा कैसे हुआ? 😳",
+    ),
+    "curiosity": (
+        "भाई, {topic} वाला moment miss मत करना! 👀",
+        "रुको, {topic} में एक बात खास है! 😳",
+        "ये {topic} वाला scene देखने लायक है! 🔥",
+        "आखिर {topic} वाली बात क्या है? 🤔",
+        "अरे, {topic} पर नज़र रखना भाई! 👀",
+        "{topic} का ये moment कुछ अलग है! ✨",
+    ),
+}
+HEADLINE_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does",
+    "for", "from", "got", "he", "her", "him", "his", "i", "in", "into", "is", "it",
+    "its", "me", "my", "of", "on", "or", "our", "she", "so", "that", "the", "their",
+    "them", "there", "they", "this", "to", "us", "was", "we", "were", "what", "when",
+    "where", "which", "who", "with", "you", "your", "एक", "और", "का", "की", "के",
+    "को", "में", "पर", "से", "था", "थी", "थे", "है", "हैं", "ये", "यह", "जो", "कि",
+    "तो", "ही", "भी", "इस", "उस", "उसने", "उन्होंने", "कर", "करके", "हो", "गया",
+}
+HEADLINE_TOPIC_PREFERENCES = {
+    "gaming": ("clutch", "game", "match", "squad", "kill", "जीत", "खेल", "गेम"),
+    "funny": ("मज़ाक", "मजाक", "joke", "फनी", "funny", "scene", "हंसी", "हँसी"),
+    "emotional": ("mother", "father", "family", "love", "दिल", "प्यार", "याद", "माँ", "मां"),
+    "suspense": ("secret", "mystery", "twist", "ending", "राज़", "राज", "box", "आखिर"),
+    "shocking": ("crash", "surprise", "unexpected", "suddenly", "shocked", "shock", "अचानक", "हैरान"),
+}
+GENERIC_HEADLINES = (
+    "भाई, इस scene में कुछ खास है! 👀",
+    "ये moment miss मत करना भाई! 🔥",
+    "रुको ज़रा, इस scene पर नज़र रखो! 😳",
+    "अरे भाई, ये moment देखने लायक है! 👀",
+    "इस clip की vibe कुछ अलग है! ✨",
+    "भाई, इस part को पूरा देखना! 🤯",
+    "ये scene scroll करके मत जाना! 👀",
+    "इस moment में कुछ तो खास है! 🔥",
+)
 
 
 def log(message):
@@ -517,7 +620,7 @@ PlayResY: {height}
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,Arial,{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,{margin},{margin},{vertical_margin},1
-Style: ViralHeadline,Arial,{headline_font_size},&H00FFFFFF,&H00FFFFFF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,3,2,8,{margin},{margin},0,1
+Style: ViralHeadline,Noto Sans Devanagari,{headline_font_size},&H00FFFFFF,&H00FFFFFF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,3,2,8,{margin},{margin},0,1
 Style: Subscribe,Arial,{subscribe_font_size},&H00D2A6FF,&H00D2A6FF,&H00101010,&H80000000,-1,0,0,0,100,100,1,0,1,2,2,8,{margin},{margin},0,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -572,6 +675,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return count
 
 
+@lru_cache(maxsize=1)
+def emoji_font_available():
+    matcher = shutil.which("fc-match")
+    if not matcher:
+        return False
+    try:
+        result = subprocess.run(
+            [matcher, "Noto Color Emoji", "-f", "%{file}"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and Path(result.stdout.strip()).is_file()
+
+
+def remove_unsupported_emoji(value):
+    if emoji_font_available():
+        return value
+    return re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]\ufe0f?", "", value).strip()
+
+
 def wrap_headline(headline, width, font_size):
     max_characters = max(16, int(width / (font_size * 0.55)))
     lines = []
@@ -591,12 +718,42 @@ def wrap_headline(headline, width, font_size):
     return lines
 
 
-def create_viral_headline(transcript, clip, timeline):
+def classify_headline_style(text):
+    normalized_text = text.casefold()
+    scores = {
+        style: sum(
+            len(re.findall(rf"(?<!\w){re.escape(cue)}(?!\w)", normalized_text))
+            for cue in cues
+        )
+        for style, cues in HEADLINE_STYLE_CUES.items()
+    }
+    selected = max(scores, key=scores.get)
+    return selected if scores[selected] else "curiosity"
+
+
+def headline_topic(text, style):
+    tokens = re.findall(r"[A-Za-z0-9]+|[\u0900-\u097F]+", text)
+    token_map = {token.casefold(): token for token in tokens}
+    for preferred in HEADLINE_TOPIC_PREFERENCES.get(style, ()):
+        if preferred.casefold() in token_map:
+            return token_map[preferred.casefold()]
+    for token in tokens:
+        if token.casefold() not in HEADLINE_STOP_WORDS and len(token) > 2:
+            return token
+    return ""
+
+
+def create_viral_headline(transcript, clip, timeline, video_id=""):
     source_text = " ".join(
         segment.get("text", "").strip()
         for segment in transcript
         if segment["end"] > clip["start"] and segment["start"] < clip["end"]
     )
+    style = classify_headline_style(source_text)
+    seed = hashlib.sha256(
+        f"{video_id}|{clip['start']}|{clip['end']}|{source_text}".encode("utf-8")
+    ).digest()
+    index = int.from_bytes(seed[:4], "big")
     sentences = [
         sentence.strip(" \t\r\n.,!?;:-")
         for sentence in re.split(r"(?<=[.!?])\s+", source_text)
@@ -606,26 +763,25 @@ def create_viral_headline(transcript, clip, timeline):
         sentence = max(
             sentences,
             key=lambda item: (
-                any(cue in item.lower() for cue in INTEREST_WORDS),
+                sum(
+                    len(re.findall(rf"(?<!\w){re.escape(cue)}(?!\w)", item.casefold()))
+                    for cue in HEADLINE_STYLE_CUES.get(style, ())
+                ),
+                sum(cue in item.casefold() for cue in INTEREST_WORDS),
                 min(len(item.split()), 12),
             ),
         )
-        words = sentence.split()[:10]
-        headline = " ".join(words).strip(" \t\r\n.,!?;:-")
-        if len(headline) > 88:
-            headline = headline[:88].rsplit(" ", 1)[0].rstrip(".,!?;:-")
-        return headline, "transcript"
+        topic = headline_topic(sentence, style)
+        if topic:
+            templates = HEADLINE_TEMPLATES[style]
+            headline = templates[index % len(templates)].format(topic=topic)
+            return remove_unsupported_emoji(headline), f"transcript:{style}"
 
     rows = [row for row in timeline if clip["start"] <= row["time"] < clip["end"]]
     motion = sum(row.get("visualMotion", 0.0) for row in rows) / max(1, len(rows))
-    speech = sum(row.get("audioEnergy", 0.0) for row in rows) / max(1, len(rows))
-    if motion >= 0.55:
-        return "The Action Starts Right Here", "visual-motion"
-    if speech >= 0.6:
-        return "Listen to What Happens Next", "audio-energy"
-    if rows and motion < 0.2 and speech < 0.2:
-        return "A Quiet Moment Worth Staying For", "calm-scene"
-    return "Watch This Moment Unfold", "highlight-context"
+    fallback_index = index % len(GENERIC_HEADLINES)
+    fallback_style = "visual-motion" if motion >= 0.55 else "highlight-context"
+    return remove_unsupported_emoji(GENERIC_HEADLINES[fallback_index]), fallback_style
 
 
 def escape_filter_path(file_path):
@@ -921,7 +1077,9 @@ def render_clip(
         profile, clip["interestScore"], mood, editing_style
     )
     music_path, music_info = choose_requested_music_track(music_track, mood)
-    headline, headline_source = create_viral_headline(transcript, clip, timeline)
+    headline, headline_source = create_viral_headline(
+        transcript, clip, timeline, Path(input_path).name
+    )
     source_width = max(1, int(profile.get("width", width)))
     source_height = max(1, int(profile.get("height", height)))
     fit_scale = min(width / source_width, height / source_height)
